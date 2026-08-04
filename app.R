@@ -667,8 +667,8 @@ ui <- fluidPage(
 			tags$li(strong("Resume support: "), 
 			  "If processing is interrupted, completed sites are recorded in the manifest file and can be skipped automatically when rerun using the same settings."
 			  ),
-			tags$li("ignore_manifest"), 
-			  "Use the checkbox (left side panel) to ignore the download manifest to re-download all selected sites even if they were previously completed."
+			tags$li(strong("Force reprocess: "), 
+			  "Use the 'Force reprocess existing sites' checkbox to ignore the download manifest and re-download all selected sites even if they were previously completed."
 			  )
 		  )
 		),

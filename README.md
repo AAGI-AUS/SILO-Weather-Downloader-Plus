@@ -156,7 +156,7 @@ GeoPackage layers include:
 - Site-to-station links
 - Australian state boundaries
 
-![GIS GeoPackage Output](screenshots/gpkg_output.png)<br>
+![GIS GeoPackage Output](figures/gpkg_output.png)<br>
 *Figure 7. GeoPackage outputs loaded into ArcGIS Pro.*
 
 ---

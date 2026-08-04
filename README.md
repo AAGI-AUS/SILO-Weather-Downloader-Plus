@@ -30,7 +30,7 @@ The application combines climate data retrieval, GIS visualisation, QA assessmen
 
 ## Main Interface
 
-![Main Interface](screenshots/main_interface.png)
+![Main Interface](figures/main_interface.png)
 
 ---
 
@@ -44,7 +44,7 @@ The application combines climate data retrieval, GIS visualisation, QA assessmen
 - Point and polygon support)
 - Automatic polygon centroid generation
  
-![Input Methods](figures/input_methods.png)
+![Input Methods](figures/input_methods.png)<br>
 *Figure 2: Manual entry and file upload workflow.*
 
 ---
@@ -57,7 +57,7 @@ The application combines climate data retrieval, GIS visualisation, QA assessmen
 - Dynamic layer controls
 - Site, station and link QA details visualisation
 
-![Interactive Map](figures/interactive_map.png)
+![Interactive Map](figures/interactive_map.png)<br>
 *Figure 3: Interactive map displaying input sites and matched stations.*
 
 ---
@@ -72,7 +72,7 @@ The application automatically:
 - Stores station metadata
 - Generates QA outputs
 
-![Nearest Station](figures/station_matching.png)
+![Nearest Station](figures/station_matching.png)<br>
 *Figure 4. Site-to-station matching and QA links.*
 
 ---
@@ -94,7 +94,7 @@ Features include:
 | 5-10 km | Moderate |
 | > 10 km | Large |
 
-![QA Mode](figures/qa_mode.png)
+![QA Mode](figures/qa_mode.png)<br>
 *Figure 5. QA mode showing distance assessment links.*
 
 ---
@@ -110,7 +110,7 @@ Colours:
 
 This improves accessibility for colour vision deficiencies.
 
-![Colourblind Mode](figures/colourblind_mode.png)
+![Colourblind Mode](figures/colourblind_mode.png)<br>
 *Figure 6. Colourblind-safe visualisation mode.*
 
 ---
@@ -156,7 +156,7 @@ GeoPackage layers include:
 - Site-to-station links
 - Australian state boundaries
 
-![GIS GeoPackage Output](screenshots/gpkg_output.png)
+![GIS GeoPackage Output](screenshots/gpkg_output.png)<br>
 *Figure 7. GeoPackage outputs loaded into ArcGIS Pro.*
 
 ---

@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+
+message: "If you use this software, please cite it as below."
+type: software
+
+title: "SILO Weather Downloader+"
+
+authors:
+  - family-names: Armstrong
+    given-names: Robert N.
+    email: rnarmstrong71@gmail.com
+    orcid: "https://orcid.org/0000-0002-9360-6153"
+  - The University of Queensland Enterprise M365 Copilot
+version: "1.0.0"
+license: MIT
+repository-code: "https://github.com/AAGI-AUS/SILO-Weather-Downloader-Plus"

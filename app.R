@@ -1,0 +1,2977 @@
+# -------------------------------------------------------
+# SILO Weather Downloader+ (Shiny App)
+# Authors: UQ Enterprise M365 Copilot and Robert Armstrong (UQ)
+# Date: June 2026
+# Extends and enhances prior R function and Python download developments under: 
+# - https://github.com/AAGI-Org-AU/invita-scripts/tree/main/scripts/INVITA-UQ/invitaR
+# - https://github.com/AAGI-Org-AU/invita-scripts/tree/main/scripts/INVITA-UQ/invita-data-management/silo_station_data
+# Data source: https://www.longpaddock.qld.gov.au/silo/point-data/
+# Data type: Allows export of Patched Point station data and Grid Point data (formerly known as Data Drill) in Standard (.txt) or APSIM (.sim) formats
+# -------------------------------------------------------
+
+
+# -------------------------------------------------------
+# Package setup: automatically installs missing packages
+# -------------------------------------------------------
+required_pkgs <- c("shiny", "leaflet", "sf", "readr", "dplyr", "httr", "rnaturalearth", "terra", "later")
+
+missing_pkgs <- setdiff(
+  required_pkgs,
+  rownames(installed.packages())
+)
+
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, dependencies = TRUE)
+}
+
+
+library(shiny)
+library(leaflet)
+library(sf)
+library(readr)
+library(dplyr)
+library(httr)
+library(rnaturalearth)
+library(later)
+
+
+# -------------------------------------------------------
+# Parameters / Constants (API endpoints and defaults)
+# Obtain initial list of all Patched Point stations within
+# 10,000km radius of Alice Springs Post Office (station 15540)
+# -------------------------------------------------------
+	SILO_BASE_URL <- "https://www.longpaddock.qld.gov.au/cgi-bin/silo"
+	PATCH_URL <- paste0(SILO_BASE_URL, "/PatchedPointDataset.php")
+	DRILL_URL <- paste0(SILO_BASE_URL, "/DataDrillDataset.php")
+
+	INIT_STATION <- "15540"
+	RADIUS_KM <- 10000
+
+# -------------------------------------------------------
+# Utility functions
+# -------------------------------------------------------
+
+# Compute distance (km) between two lat/lon points using Haversine formula
+	dist_km <- function(lat1, lon1, lat2, lon2) {
+	  rad <- pi/180
+	  lat1 <- lat1 * rad; lon1 <- lon1 * rad
+	  lat2 <- lat2 * rad; lon2 <- lon2 * rad
+	  dlat <- lat2 - lat1
+	  dlon <- lon2 - lon1
+	  a <- sin(dlat/2)^2 + cos(lat1)*cos(lat2)*sin(dlon/2)^2
+	  6371 * 2 * atan2(sqrt(a), sqrt(1-a))
+	}
+
+# Clean station/site names for file-safe output
+	clean_name <- function(x) {
+	  x <- trimws(x)
+	  x <- gsub("\\s+", "_", x)
+	  x <- gsub("[^A-Za-z0-9_]", "", x)
+	  x
+	}
+
+# -------------------------------------------------------
+# Fetch SILO station catalogue
+# Calls SILO API to retrieve nearby stations relative to INIT_STATION
+# -------------------------------------------------------
+	fetch_stations <- function() {
+	  url <- paste0(
+		PATCH_URL,
+		"?format=near&station=", INIT_STATION,
+		"&radius=", RADIUS_KM
+	  )
+
+	  r <- GET(url)
+	  txt <- content(r, "text")
+	  
+	  # Validate fetch station response
+	  lines <- strsplit(txt, "\n")[[1]][-1]
+
+	if (length(lines) <= 1) {
+	  showNotification(
+		"SILO service unavailable (try again later)",
+		type = "error"
+	  )
+	  return(NULL)
+	}
+
+	  df <- suppressWarnings(
+		read.table(
+		  text = lines,
+		  sep = "|",
+		  stringsAsFactors = FALSE,
+		  fill = TRUE,        # handle uneven rows
+		  quote = "",         # disable quote parsing
+		  comment.char = "",  # avoid comment parsing issues
+		  blank.lines.skip = TRUE
+		)
+	  )
+
+
+	  colnames(df) <- c(
+		"StationID","StationName","Latitude","Longitude",
+		"State","Elevation","Dist"
+	  )
+
+	  df$Latitude <- as.numeric(df$Latitude)
+	  df$Longitude <- as.numeric(df$Longitude)
+
+	  df
+	}
+
+# -------------------------------------------------------
+# Defines the full user interface layout for the Shiny app
+# -------------------------------------------------------
+
+ui <- fluidPage(
+
+	fluidRow(
+
+	  # App title (left side)
+	  column(
+		width = 8,
+		tags$h2("SILO Weather Downloader+")
+	  ),
+
+	  # AAGI project logo (right side)
+	  column(
+		width = 4,
+		align = "right",
+
+		tags$img(
+		  src = "AAGI_logo.png",
+		  style = "height:60px; margin-top:10px;"
+		)
+	  )
+	),
+   
+# -------------------------------------------------------
+# Global HTML head content (CSS + JS)
+# Used for styling and UI behaviour enhancements
+# -------------------------------------------------------
+   
+	tags$head(
+	
+	  # External stylesheet for icons (Font Awesome)
+	  tags$link(
+		rel = "stylesheet",
+		href = "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
+	  ),
+	  
+	  # Custom CSS styling for tooltips and map UI
+	  tags$style(HTML("
+	    /* Icon used for inline help tooltips */
+		.tooltip-icon {
+		  display: inline-block;
+		  margin-left: 4px;
+		  color: #2c7fb8;
+		  cursor: pointer;
+		  font-size: 13px;
+		  font-weight: bold;
+		  line-height: 1;
+		  vertical-align: middle;
+		}
+
+		/* Container for custom tooltip behaviour */
+		.custom-tooltip {
+		  position: relative;
+		  display: inline-block;
+		  width: 100%;
+		}
+
+		/* Hidden tooltip content */
+		.custom-tooltip .tooltip-text {
+		  visibility: hidden;
+		  opacity: 0;
+		  transition: opacity 0.2s ease-in-out;
+
+		  background-color: rgba(0,0,0,0.85);
+		  color: #fff;
+		  text-align: left;
+
+		  padding: 6px 8px;
+		  border-radius: 6px;
+
+		  position: absolute;
+		  z-index: 999;
+
+		  top: 120%;
+		  left: 0;
+
+		  font-size: 12px;
+		  line-height: 1.4;
+		  width: 180px;
+		}
+
+		/* Show tooltip when hovering */
+		.custom-tooltip:hover .tooltip-text {
+		  visibility: visible;
+		  opacity: 1;
+		}
+
+		/* Small arrow on tooltip */
+		.custom-tooltip .tooltip-text::after {
+		  content: '';
+		  position: absolute;
+		  top: -5px;
+		  left: 12px;
+		  border-width: 5px;
+		  border-style: solid;
+		  border-color: transparent transparent rgba(0,0,0,0.85) transparent;
+		}
+		
+		/* Layer Guide wrapper (right side). Styling for Leaflet layer control box */
+		.leaflet-control-layers {
+		  border-radius: 10px;
+		  box-shadow: 0px 3px 8px rgba(0,0,0,0.3);
+		  overflow: hidden;
+
+		  /* FIXED WIDTH (match Map Guide) */
+		  width: 185px !important;
+		  min-width: 185px !important;
+		}
+
+		/* Header style - collapsible header for layer panel */
+		.layer-guide-header {
+		  font-weight: bold;
+		  cursor: pointer;
+		  color: #2c7fb8;
+		  display: flex;
+		  justify-content: space-between;
+		  align-items: center;
+		  font-size: 13px;
+		  padding: 3px 8px;
+		}
+
+		/* Hidden collapsible content */
+		.layer-guide-body {
+		  display: none;
+		  padding: 5px 8px;
+		  font-size: 12px;
+		}
+		
+
+		/* Align Layer Guide exactly with Map Guide */
+		.leaflet-top.leaflet-right .leaflet-control {
+		  margin-top: 8px !important;
+		}
+
+		/* Tighten spacing inside layer guide */
+		.leaflet-control-layers form {
+		  margin: 0;
+		  padding: 0;
+		}
+
+		/* Reduce spacing between items */
+		.leaflet-control-layers label {
+		  margin-bottom: 2px !important;
+		  padding: 2px 4px !important;
+		  line-height: 0.5 !important;
+		}
+
+		/* Remove extra spacing between groups */
+		.leaflet-control-layers-list {
+		  line-height: 0.5 !important;
+		}
+
+		/* Remove separator gap */
+		.leaflet-control-layers-separator {
+		  margin: 2px 0 !important;
+		}
+
+	  ")),
+	  
+
+    # -----------------------------------------------------
+    # JavaScript injection
+    # Enhances Leaflet layer control with:
+    # - custom headings
+    # - collapsible panel behaviour
+    # -----------------------------------------------------
+	  tags$script(HTML("
+		$(document).on('shiny:connected', function() {
+
+		  setTimeout(function() {
+
+			var ctrl = document.querySelector('.leaflet-control-layers');
+			if (!ctrl) return;
+
+			// prevent duplicate injection
+			if (ctrl.classList.contains('layer-guide-ready')) return;
+			ctrl.classList.add('layer-guide-ready');
+
+			var form = ctrl.querySelector('form');
+
+			var baseList = form.querySelector('.leaflet-control-layers-base');
+			var overlayList = form.querySelector('.leaflet-control-layers-overlays');
+
+			// Add heading for base map layers
+			if (baseList && !baseList.classList.contains('has-header')) {
+			  var baseHeader = document.createElement('div');
+			  baseHeader.innerHTML = '<b>🗺️ Base Maps</b>';
+			  baseHeader.style.margin = '4px 0 2px 0';
+			  baseHeader.style.color = '#2c7fb8';
+
+			  baseList.insertBefore(baseHeader, baseList.firstChild);
+			  baseList.classList.add('has-header');
+			}
+			
+			// Add heading for overlay layers
+			if (overlayList && !overlayList.classList.contains('has-header')) {
+			  var overlayHeader = document.createElement('div');
+			  overlayHeader.innerHTML = '<b>📦 I/O Layers</b>';
+			  overlayHeader.style.margin = '6px 0 2px 0';
+			  overlayHeader.style.color = '#2c7fb8';
+
+			  overlayList.insertBefore(overlayHeader, overlayList.firstChild);
+			  overlayList.classList.add('has-header');
+			}
+
+			// Wrap control in collapsible panel
+			var body = document.createElement('div');
+			body.className = 'layer-guide-body';
+			body.appendChild(form);
+
+			var header = document.createElement('div');
+			header.className = 'layer-guide-header';
+			header.innerHTML = '🗂️ Layer Guide <span class=\"arrow\">▼</span>';
+
+			header.onclick = function() {
+			  $(body).slideToggle(150);
+			  var arrow = header.querySelector('.arrow');
+			  arrow.textContent = (arrow.textContent === '▼') ? '▲' : '▼';
+			};
+
+			ctrl.innerHTML = '';
+			ctrl.appendChild(header);
+			ctrl.appendChild(body);
+
+		  }, 600);
+
+		});
+	  "))
+
+	),
+
+
+# -----------------------------------------------------
+# Main layout (sidebar + map panel)
+# -----------------------------------------------------
+  sidebarLayout(
+  
+    # -----------------------------------------------------
+    # Sidebar: user inputs and controls
+    # -----------------------------------------------------
+    sidebarPanel(
+	div(
+		style = "height: calc(100vh - 120px); overflow-y: auto; padding-right: 10px;",
+		
+	  # Section: manual point entry
+	  tags$b("Manual point input"),
+      br(),
+	  
+	# Site name input - default Gatton Campus, QLD
+	tags$label(
+	  "Site name (id)",
+		tags$i(class = "fa fa-info-circle tooltip-icon",
+		title = "Unique name for your site (e.g. Farm1). This is stored internally as 'id' and is used for file naming, outputs and linking sites"
+	  )
+	),
+      textInput("id", NULL, "Gatton Campus"),
+	  
+	  # Default latitude input 	  
+	  tags$label(
+		"Latitude",
+		tags$i(class = "fa fa-info-circle tooltip-icon", 
+		title = "Decimal degrees (e.g. -27.5558)")
+	  ),
+	  numericInput("lat", NULL, -27.5558),
+	  
+	  # Default longitude input  
+	  tags$label(
+	    "Longitude",
+		tags$i(class = "fa fa-info-circle tooltip-icon", 
+		title = "Decimal degrees (e.g. 152.3350)")
+	  ),
+	  numericInput("lon", NULL, 152.3350),
+
+      # Point actions
+	  actionButton("add", "Add Point",
+	    title = "Add site, lat and lon. Multiple points can be added separately"
+	  ),
+
+	  # Point controls
+	  actionButton("undo_point", "Undo Last Point"),
+	  actionButton("clear_points", "Clear All Points"),
+
+	  br(), br(),
+
+	  # Polygon management (used for shapefile inputs)
+	  actionButton("undo_poly", "Undo Last Polygon"),
+	  actionButton("clear_polys", "Clear All Polygons"),
+
+      hr(),
+      
+	  # File upload input (CSV or shapefile ZIP)
+	  tags$label(
+		"File input (.csv or .zip)",
+		tags$i(class = "fa fa-info-circle tooltip-icon", 
+		title = "CSV must contain id or name for sites and lat/lon columns. ZIP must contain full shapefile (.shp, .shx, .dbf)")
+	  ),
+	  fileInput("file", NULL, accept=c(".csv", ".zip")),
+
+      hr(),
+	  
+	  # Output directory
+      textInput("outdir","Output directory", getwd()),
+	  
+	  # Output format selection
+      selectInput(
+        "format",
+        "Output format",
+        choices = c("standard", "apsim"),
+        selected = "standard"
+      ),
+
+      # Data source selection
+      selectInput(
+        "datatype",
+        "Data source",
+        choices = c(
+          "Patch point (station)" = "patch",
+          "Grid point (site)" = "drill",
+          "Both" = "both"
+        ),
+        selected = "both"
+      ),
+	  
+	  # Start / end date range 
+      dateInput("start","Start date",as.Date("2000-01-01")),
+      dateInput("end","End date",Sys.Date()-1),
+	  
+	  # Required email for SILO API access / correspondence
+      textInput("email","Email"),
+	  
+	checkboxInput(
+	  "ignore_manifest",
+	  tagList(
+		"Force reprocess existing sites",
+		tags$i(
+		  class = "fa fa-info-circle tooltip-icon",
+		  title = "Ignores the download manifest and re-downloads all selected sites even if they were previously completed"
+		)
+	  ),
+	  value = FALSE
+	),
+	  
+	# Input feature toggles	  
+	checkboxInput(
+	  "qa_mode",
+	  tagList(
+		"Enable QA Mode",
+		tags$i(class = "fa fa-info-circle tooltip-icon",
+		title = "Shows distance QA: colours, thicker lines, and labels"
+		)
+	  ),
+	  value = TRUE
+	),
+
+	checkboxInput(
+	  "show_guide",
+	  tagList(
+		"Show map guide",
+		tags$i(class = "fa fa-info-circle tooltip-icon",
+		 title = "Displays legend and interaction guide on the map"
+		)
+	  ),
+	  value = TRUE
+	),
+
+	checkboxInput(
+	  "cb_mode",
+	  tagList(
+		"Colourblind-safe mode",
+		tags$i(class = "fa fa-info-circle tooltip-icon",
+		title = "Switches map colours to colourblind-friendly palette (blue/orange/purple)"
+		)
+	  ),
+	  value = FALSE
+	),
+
+	# Run / stop controls
+    actionButton("run","Run",class="btn-primary"),
+    #actionButton("stop","Stop",class="btn-danger"),
+ 
+	hr(),
+	
+	# Output download controls
+    downloadButton("download","Download Summary CSV",
+	  title = "Download a summary CSV including site (id), station, distance, file paths and request URLs"
+	  ),
+
+	downloadButton("download_gpkg","Download GIS GeoPackage",
+	  title = "Download all layers in a single GeoPackage file (.gpkg)"
+	),
+	
+	hr(),
+
+	tags$b("Output location:"),
+
+	verbatimTextOutput("output_path"),
+	
+	# Goto output folder
+	actionButton(
+	  "open_folder",
+	  "Open Output Folder",
+	  icon = icon("folder-open")
+	  )	
+	 )
+	),
+
+# -------------------------------------------------------
+# Main Panel: Map display and user guidance interface
+# -------------------------------------------------------
+    mainPanel(
+	
+	# -------------------------------------------------------
+	# Leaflet map output
+	# - Primary visualisation component
+	# - Displays points, stations, links, and GIS layers
+	# -------------------------------------------------------
+	leafletOutput("map",height=550),
+
+	# -------------------------------------------------------
+	# Conditional Map Guide Panel
+	# - Only shown when user enables "show_guide"
+	# - Provides legend + interaction instructions
+	# -------------------------------------------------------
+	conditionalPanel(
+	  condition = "input.show_guide == true",
+	  
+	# Floating panel positioned over the map
+	absolutePanel(
+	  top = 10,
+	  left = 70,
+	  width = 180,
+	  draggable = FALSE,
+	  
+	  # Styling ensures a semi-transparent, readable overlay
+	  style = "background-color: rgba(255,255,255,0.95);
+			   padding:10px;
+			   border-radius:10px;
+			   box-shadow: 0px 3px 8px rgba(0,0,0,0.3);
+			   font-size:12px;",
+
+	  tags$div(
+
+	# ---------------------------------------------------
+	# Collapsible header for Map Guide
+	# - Clicking toggles visibility of guide content
+	# ---------------------------------------------------
+	tags$div(
+	  class = "custom-tooltip",
+	  
+	  # JavaScript toggle behaviour
+	  onclick = "
+		var content = this.nextElementSibling;
+		var arrow = this.querySelector('.arrow');
+		$(content).slideToggle(150);
+		arrow.textContent = (arrow.textContent === '▼') ? '▲' : '▼';
+	  ",
+
+	  style = "
+		font-weight:bold;
+		cursor:pointer;
+		color:#2c7fb8;
+		display:flex;
+		justify-content:space-between;
+		align-items:center;
+		font-size:13px;
+	  ",
+
+	  # Header title + expand/collapse arrow
+	  tags$span("🗺️ Map Guide"),
+	  tags$span("▼", class = "arrow"),
+
+	  # Tooltip shown on hover
+	  tags$div(
+		class = "tooltip-text",
+		"Click to expand / collapse", tags$br(),
+		"Sidebar toggle: show / hide"
+	  )
+	),
+
+        # ---------------------------------------------------
+        # Hidden content (expanded when clicked)
+        # - Legend + interaction instructions
+        # --------------------------------------------------
+		tags$div(
+		style = "margin-top:5px; display:none;",
+
+		  tags$hr(style="margin:4px 0;"),
+		  
+		  # Dynamic legend generated in server
+		  uiOutput("legend_ui"),
+
+		  tags$br(),
+		  
+		  # Interaction instructions for users
+		  tags$b("Interactions"),
+		  tags$ul(
+			style = "padding-left:15px; margin:4px 0;",
+			tags$li("Hover: info"),
+			tags$li("Click site: zoom"),
+			tags$li("Click station: linked sites"),
+			tags$li("Click line: QA details")
+		  )
+		)
+	  )
+	)
+  ),
+
+
+	# -------------------------------------------------------
+	# Status output
+	# - Displays current processing status or completion message
+	# -------------------------------------------------------
+	verbatimTextOutput("status"),
+
+	# -------------------------------------------------------
+	# Expandable User Guide section
+	# - Provides detailed instructions and documentation
+	# -------------------------------------------------------
+
+	tags$details(
+	
+	  style = "margin-top:15px;",
+
+	  tags$summary(
+		style = "font-weight:bold; font-size:14px; cursor:pointer;",
+		"📘 User Guide (click to expand)"
+	  ),
+
+	  tags$div(
+		style = "margin-top:10px; font-size:13px;",
+				
+		# -------------------------------------------------------
+		# Quick instructions
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("📋 Quick Instructions"),
+		  tags$ol(
+			tags$li("Add points manually OR upload a CSV or zipped shapefile"),
+			tags$li("Select output format and data source (Patched point, Grid point or Both)"),
+			tags$li("Choose date range"),
+			tags$li("Enter your email (allows access to API download)"),
+			tags$li("Click Run to download data"),
+			tags$li(strong("Resume support: "), 
+			  "If processing is interrupted, completed sites are recorded in the manifest file and can be skipped automatically when rerun using the same settings."
+			  ),
+			tags$li("ignore_manifest"), 
+			  "Use the checkbox (left side panel) to ignore the download manifest to re-download all selected sites even if they were previously completed."
+			  )
+		  )
+		),
+		
+		# -------------------------------------------------------
+		# Input requirements instructions
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("📥 Input Requirements"),
+		  tags$ul(
+			tags$li("Latitude/Longitude must be decimal degrees"),
+			tags$li("CSV must contain 'lat' and 'lon' columns. An 'id' or 'name' column can be provided to define site names. If 'id' or 'name' is not provided, it will be auto-generated (e.g. site_1, site_2)"),
+			tags$li("Shapefiles must include .shp, .shx, .dbf (zipped)"),
+			tags$li("If an id field is present, it is used as the site identifier. Otherwise, a name field (if present) will be used. If neither exists, site IDs are automatically generated. ")
+		  )
+		),
+
+		# -------------------------------------------------------
+		# Output description
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("📦 Outputs"),
+		  tags$ul(
+			tags$li("Weather files are saved in a structured folder system based on format and data type"),
+			tags$ul(
+			  tags$li("Standard = ASCII (.txt)"),
+			  tags$li("APSIM = (.sim) Note: SILO does not include an elevation")
+			),
+			tags$li("Summary CSV including site (id), station, distance, file paths and request URLs"),
+			tags$li("GeoPackage (.gpkg) including:"),
+
+			tags$ul(
+			  tags$li("Input points"),
+			  tags$li("Result sites (Grid points)"),
+			  tags$li("Stations (Patched point stations)"),
+			  tags$li("Site-to-station links"),
+			  tags$li("State boundaries")
+			)
+		  )
+		),
+
+		# -------------------------------------------------------
+		# Folder structure explanation
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("📁 Output Folder Structure"),
+
+		  tags$p(strong("Files are organised automatically as follows:")),
+
+		  tags$pre("
+	output_directory/
+	├── standard/
+	│   ├── patch/
+	│   │   └── StationName.txt
+	│   └── grid/
+	│       └── SiteName_site.txt
+	│
+	└── apsim/
+		├── patch/
+		│   └── StationName.sim
+		└── grid/
+			└── SiteName_site.sim
+	"),
+
+		  tags$ul(
+			tags$li("Patch files are named using the nearest station name"),
+			tags$li("Grid files are named using the site name"),
+			tags$li("Both Patch and Grid files are saved when 'Both' is selected"),
+			tags$li("Existing folders are reused if they already exist")
+		  )
+		),
+
+		# -------------------------------------------------------
+		# GIS usage instructions
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("🗺️ Using GeoPackage in GIS"),
+		  tags$p(strong("QGIS")),
+		  tags$ul(
+			tags$li("Layer → Add Vector Layer"),
+			tags$li("Select .gpkg file"),
+			tags$li("Click Add")
+		  ),
+		  tags$p(strong("ArcGIS Pro")),
+		  tags$ul(
+			tags$li("Map → Add Data"),
+			tags$li("Select .gpkg file"),
+			tags$li("Add desired layers")
+		  )
+		),
+
+		# -------------------------------------------------------
+		# QA behaviour explanation
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("🔍 QA & Map Behaviour"),
+		  tags$ul(
+			tags$li("Hover: view site or station info instantly"),
+			tags$li("Click site: zoom to site and its nearest station"),
+			tags$li("Click station: zoom to all linked sites"),
+			tags$li("Click line: view QA details and request URLs"),
+			tags$li("Colour-coded lines show distance quality"),
+			tags$li("Map auto-zooms after processing"),
+			tags$li(
+			  strong("Interrupted downloads: "),
+			  "If processing is interrupted, completed sites are recorded in the download manifest. Rerunning the download with the same settings automatically resumes progress by skipping previously completed sites."
+			),
+			#tags$li("Stop cancels processing after current request"),
+			tags$li("Layer control allows toggling of grid data, stations and link lines")
+		  )
+		),
+
+		# -------------------------------------------------------
+		# Distance legend (dynamic)
+		# -------------------------------------------------------
+		tags$details(
+		  tags$summary("🎯 Distance to Nearest Station"),
+		  tags$ul(    
+			tags$p("Distance colouring applies to site-to-station link lines, not the point locations."),
+			uiOutput("distance_guide_ui")
+		  )
+		)
+	  )
+	),
+		
+	   br(),
+	   
+	   
+	# -------------------------------------------------------
+	# Informational footer
+	# - Explains SILO data source and licensing
+	# -------------------------------------------------------
+	   tags$div(
+        style = "font-size: 13px; color: #444; line-height: 1.4;",
+    
+        tags$p(
+          "The SILO Weather Downloader retrieves 'Standard' (ASCII .txt) and APSIM (.sim) formatted Patched point station data and Grid point location data from the Scientific Information for Land Owners (SILO) database.",
+          tags$a(
+            href = "https://www.longpaddock.qld.gov.au/silo/",
+            target = "_blank",
+            "https://www.longpaddock.qld.gov.au/silo/"
+          ),
+        ),
+
+		tags$p(
+          "SILO is a database of Australian climate data from 1889 to the present. It provides daily meteorological datasets for a range of climate variables in ready-to-use formats suitable for biophysical modelling, research and climate applications."
+        ),
+
+        tags$strong("License:"),
+
+        
+		tags$p(
+		  "SILO products are freely available under the ",
+		  tags$a(
+		    href = "https://creativecommons.org/licenses/by/4.0/",
+		    target = "_blank",
+		    "Creative Commons Attribution 4.0 International (CC BY 4.0)"
+		  ),
+		  " licence. Under this licence users can copy, modify and redistribute the data, provided you acknowledge SILO as the data source and indicate if any changes were made to the data."
+		),
+		
+		# AAGI SP logo block footer
+		tags$div(
+		  style = "margin-top:15px; text-align:left;",
+
+			tags$img(
+			  src = "AAGI_SPlogo.png",
+			  style = "
+				width:750px;
+				height:auto;
+				max-width:100%;
+				object-fit:contain;
+			  "
+			)
+		)		
+
+	   ),
+  
+	  )
+    )
+  )
+
+# -------------------------------------------------------
+# Colourblind helper (Cb safe + toggleable)
+# -------------------------------------------------------
+	get_link_color <- function(dist, cb_mode = FALSE) {
+
+	  if (isTRUE(cb_mode)) {
+		# Colourblind-safe palette (Okabe-Ito)
+		ifelse(dist < 5,  "#0072B2",   # blue
+		ifelse(dist < 10, "#E69F00",   # orange
+							  "#CC79A7"))  # purple
+	  } else {
+		# Original colours (unchanged)
+		ifelse(dist < 5,  "green",
+		ifelse(dist < 10, "orange",
+							  "red"))
+	  }
+	}
+
+# -------------------------------------------------------
+# Server block
+# -------------------------------------------------------
+
+server <- function(input, output, session) {
+
+	# -------------------------------------------------------
+	# Load Australia state boundaries (spatial layer)
+	# - Uses rnaturalearth to retrieve administrative regions
+	# - Returns as an 'sf' object for GIS operations
+	# - Wrapped in tryCatch to prevent app crash if it fails
+	# -------------------------------------------------------
+	aus_states <- tryCatch(
+	  rnaturalearth::ne_states(
+		country = "Australia",
+		returnclass = "sf"
+	  ),
+	  error = function(e) {
+		showNotification("Failed to load state boundaries", type = "error")
+		NULL
+	  }
+	)
+
+	# -------------------------------------------------------
+	# Filter dataset to include only primary states/territories
+	# - Removes minor or irrelevant administrative regions
+	# -------------------------------------------------------
+	keep_states <- c(
+	  "Queensland",
+	  "New South Wales",
+	  "Victoria",
+	  "Tasmania",
+	  "South Australia",
+	  "Western Australia",
+	  "Northern Territory",
+	  "Australian Capital Territory"
+	)
+	
+	aus_states <- aus_states[aus_states$name %in% keep_states, ]
+	
+	# ------------------------------------------------------- 
+    # Add state abbreviations
+    # - Used for map labels (e.g. QLD, NSW)
+	# -------------------------------------------------------
+	aus_states$abbr <- dplyr::recode(aus_states$name,
+	  "Queensland" = "QLD",
+	  "New South Wales" = "NSW",
+	  "Victoria" = "VIC",
+	  "Tasmania" = "TAS",
+	  "South Australia" = "SA",
+	  "Western Australia" = "WA",
+	  "Northern Territory" = "NT",
+	  "Australian Capital Territory" = "ACT"
+	)
+
+	# -------------------------------------------------------
+	# Compute centroids of each state polygon
+	# - Used to place state labels on the map
+	# - st_point_on_surface ensures label point lies within polygon
+	# -------------------------------------------------------
+	state_centroids <- suppressWarnings(sf::st_point_on_surface(aus_states))
+
+	# Extract numeric coordinates from sf geometry
+	coords <- sf::st_coordinates(state_centroids)
+
+	# Store coordinates for Leaflet rendering
+	state_centroids$lon <- coords[,1]
+	state_centroids$lat <- coords[,2]
+	
+	# -------------------------------------------------------
+	# Reactive storage (application state)
+	# - Holds user data, spatial objects, and results
+	# - Automatically updates UI when values change
+	# -------------------------------------------------------
+	rv <- reactiveValues(
+	  pts_manual = NULL,
+	  pts_file = NULL,
+	  centroids = NULL,
+	  polys = NULL,
+	  result = NULL,
+	  #stop = FALSE
+	)
+
+	# -------------------------------------------------------
+	# Dynamic legend UI (map legend)
+	# - Updates automatically based on colourblind mode toggle
+	# - Displays distance categories for site-to-station links
+	# ------------------------------------------------------
+	output$legend_ui <- renderUI({
+	
+	  # Determine whether colourblind mode is active
+	  cb <- if (is.null(input$cb_mode)) FALSE else isTRUE(input$cb_mode)
+	  
+	  # Helper function to draw coloured circle icons
+	  circle <- function(col) {
+		tags$span(
+		  style = paste0(
+			"display:inline-block;
+			 width:10px;
+			 height:10px;
+			 border-radius:50%;
+			 background-color:", col, ";
+			 margin-right:6px;"
+		  )
+		)
+	  }
+	  
+	  # Return legend UI with appropriate colour scheme
+	  if (cb) {
+		tagList(
+		  tags$b("Distance (site → station links)"),
+		  tags$div(circle("#0072B2"), "Link < 5 km (Good)"),
+		  tags$div(circle("#E69F00"), "Link 5–10 km (Moderate)"),
+		  tags$div(circle("#CC79A7"), "Link > 10 km (Large)")
+		)
+	  } else {
+		tagList(
+		  tags$b("Distance (site → station links)"),
+		  tags$div(circle("green"), "Link < 5 km (Good)"),
+		  tags$div(circle("orange"), "Link 5–10 km (Moderate)"),
+		  tags$div(circle("red"), "Link > 10 km (Large)")
+		)
+	  }
+
+	})
+	
+	# Ensure legend remains active even when hidden
+	outputOptions(output, "legend_ui", suspendWhenHidden = FALSE)
+	
+	# -------------------------------------------------------
+	# Distance guide UI (used in User Guide panel)
+	# - More descriptive legend explaining QA interpretation
+	# -------------------------------------------------------	
+	output$distance_guide_ui <- renderUI({
+	
+	  cb <- if (is.null(input$cb_mode)) FALSE else isTRUE(input$cb_mode)
+
+	  circle <- function(col) {
+		tags$span(
+		  style = paste0(
+			"display:inline-block;
+			 width:10px;
+			 height:10px;
+			 border-radius:50%;
+			 background-color:", col, ";
+			 margin-right:6px;"
+		  )
+		)
+	  }
+	  
+
+	  if (isTRUE(input$cb_mode)) {
+
+		tagList(
+		  tags$li(tagList(circle("#0072B2"), "Link < 5 km (Good - but always check site vs station elevations)")),
+		  tags$li(tagList(circle("#E69F00"), "Link 5–10 km (Moderate)")),
+		  tags$li(tagList(circle("#CC79A7"), "Link > 10 km (Large)"))
+		)
+
+	  } else {
+
+		tagList(
+		  tags$li(tagList(circle("green"), "Link < 5 km (Good - but always check site vs station elevations)")),
+		  tags$li(tagList(circle("orange"), "Link 5–10 km (Moderate)")),
+		  tags$li(tagList(circle("red"), "Link > 10 km (Large)"))
+		)
+
+	  }
+	})
+
+	# -------------------------------------------------------
+	# Leaflet map rendering (initial state)
+	# - Defines base maps, overlays, and map bounds
+	# -------------------------------------------------------
+	output$map <- renderLeaflet({
+	  leaflet() %>%
+
+		# ---------------------------------------------------
+		# Base map layers (user can switch between them)
+		# ---------------------------------------------------
+		addProviderTiles(providers$Esri.WorldImagery, group = "Esri World Imagery") %>%
+		addProviderTiles(providers$OpenStreetMap, group = "Open Street Map") %>%
+		addProviderTiles(providers$OpenTopoMap, group = "Open Topo Map") %>%
+		addProviderTiles(providers$Esri.WorldTopoMap, group = "Esri World Topo Map") %>%
+		addProviderTiles(providers$Esri.NatGeoWorldMap, group = "Esri Nat. Geo. Map") %>%
+
+		# Add state boundaries
+		addPolygons(
+		  data = aus_states,
+		  color = "black",
+		  weight = 1.2,
+		  fill = FALSE,
+		  opacity = 0.9,
+		  group = "State boundaries",
+		  label = ~name
+		) %>%
+		
+		# State label layer
+		addLabelOnlyMarkers(
+		  data = state_centroids,
+		  lng = ~lon,
+		  lat = ~lat,
+		  label = ~abbr,
+		  labelOptions = labelOptions(
+			noHide = TRUE,
+			direction = "center",
+			textOnly = TRUE,
+			style = list(
+			  "font-size" = "12px",
+			  "font-weight" = "bold",
+			  "color" = "black"
+			)
+		  ),
+		  group = "State labels"
+		) %>%
+
+	# ---------------------------------------------------
+	# Layer control panel
+	# - Allows toggling base maps and overlays
+	# ---------------------------------------------------
+	addLayersControl(
+	  baseGroups = c("Esri World Imagery", "Open Street Map", "Open Topo Map", "Esri World Topo Map", "Esri Nat. Geo. Map"),
+
+	  overlayGroups = c(
+		"State boundaries",
+		"State labels",
+		"Grid point for site",
+		"Patched point station",
+		"Site → Station links"
+	  ),
+
+	  options = layersControlOptions(collapsed = FALSE)
+	) %>%
+
+	  # Set default view extent (Australia)
+	  fitBounds(112, -44, 154, -10)
+	})
+
+	# ---------------------------------------------------
+	# Sidebar panel event - allows user to add manual points
+	# - Triggered when user clicks "Add Point")
+	# ---------------------------------------------------
+  observeEvent(input$add,{
+ 	# Do manual input validation
+
+	# Site name exists
+	if (is.null(input$id) || nchar(trimws(input$id)) == 0) {
+	  showNotification("Site name is required", type = "error")
+	  return(NULL)
+	}
+
+	# Latitude - exists and within valid range
+	if (is.null(input$lat) || is.na(input$lat)) {
+	  showNotification("Latitude is required", type = "error")
+	  return(NULL)
+	}
+
+	if (input$lat < -90 || input$lat > 90) {
+	  showNotification("Latitude must be between -90 and 90", type = "error")
+	  return(NULL)
+	}
+
+	# Longitude - exists and within valid range
+	if (is.null(input$lon) || is.na(input$lon)) {
+	  showNotification("Longitude is required", type = "error")
+	  return(NULL)
+	}
+
+	if (input$lon < -180 || input$lon > 180) {
+	  showNotification("Longitude must be between -180 and 180", type = "error")
+	  return(NULL)
+	}  
+	
+	# ---------------------------------------------------
+	# Create a data frame for the new point
+	# ---------------------------------------------------
+	df <- data.frame(
+      id = input$id,          # site name
+      lat = input$lat,        # latitude
+      lon = input$lon,        # longitude
+      source = "manual",      # identifies origin (manual input)
+      order = Sys.time()      # timestamp (used for ordering/undo)
+	)
+
+	# ---------------------------------------------------
+	# Convert to spatial object (sf)
+	# - Required for mapping and spatial operations
+	# ---------------------------------------------------
+    sfobj <- st_as_sf(df, coords=c("lon","lat"), crs=4326, remove=FALSE)
+	
+	# Add new point to reactive storage
+	rv$pts_manual <- dplyr::bind_rows(rv$pts_manual, sfobj)
+
+	# Remove duplicate points (same id + coordinates).
+	rv$pts_manual <- rv$pts_manual %>%
+	  dplyr::distinct(id, lat, lon, .keep_all = TRUE)
+
+  })
+
+# ---------------------------------------------------
+# Delete / undo controls
+# ---------------------------------------------------
+
+	# ---------------------------------------------------
+	# Undo last manual point
+	# - Removes the most recently added point (manual or file)
+	# ---------------------------------------------------
+	observeEvent(input$undo_point, {
+
+	  # Retrieve stored points
+	  pts_manual <- rv$pts_manual
+	  pts_file   <- rv$pts_file
+	  
+	# Combine all non-centroid points into one dataset
+	pts <- dplyr::bind_rows(
+	  pts_manual,
+	  if (!is.null(pts_file)) pts_file[pts_file$source != "polygon_centroid", ]
+	)
+	
+	  # If no points exist, do nothing
+	  if (is.null(pts) || nrow(pts) == 0) {
+		return(NULL)
+	  }
+
+	# ---------------------------------------------------
+	# Identify the most recently added point
+	# - Uses 'order' timestamp to find latest entry
+	# ---------------------------------------------------
+	  last_idx <- which.max(pts$order)
+	  last_source <- pts$source[last_idx]
+	  
+	# ---------------------------------------------------
+	# Case 1: Last point came from manual input
+	# ---------------------------------------------------
+	  if (last_source == "manual" && !is.null(pts_manual) && nrow(pts_manual) > 0) {
+
+		idx <- which.max(pts_manual$order)
+		rv$pts_manual <- pts_manual[-idx, ] # remove last manual point
+		
+	# ---------------------------------------------------
+	# Case 2: Last point came from file upload
+	# ---------------------------------------------------	
+	} else if (last_source == "file" && !is.null(pts_file)) {
+	
+	# Only consider real points (exclude centroids)
+	  pts_file_real <- pts_file[pts_file$source != "polygon_centroid", ]
+
+	  if (nrow(pts_file_real) > 0) {
+	  
+	  # Map back to original row index in full dataset
+		idx_global <- which.max(pts_file$order[pts_file$source != "polygon_centroid"])
+		real_rows  <- which(pts_file$source != "polygon_centroid")
+		row_to_remove <- real_rows[idx_global]
+
+		rv$pts_file <- pts_file[-row_to_remove, ]
+	  }
+	}
+
+	  # Reset results (forces user to rerun processing)
+	  rv$result <- NULL
+	  
+	  # Clear map points layer
+	  leafletProxy("map") %>%
+		clearGroup("points")
+
+	  showNotification("Last point removed", type = "message")
+	})
+
+	# ---------------------------------------------------
+	# Clear all points (manual + file)
+	# - Removes all input points but keeps polygon centroids
+	# ---------------------------------------------------
+	observeEvent(input$clear_points, {
+	  rv$pts_manual <- NULL
+	  rv$pts_file   <- NULL   # safe now
+
+	  # Note: polygon centroids are intentionally NOT cleared here
+	  rv$result <- NULL
+	  rv$stations_sf <- NULL
+	  rv$lines_sf <- NULL
+	  
+	  # Clear all related map layers
+	  leafletProxy("map") %>%
+		clearGroup("points") %>%
+		clearGroup("Grid point for site") %>%
+		clearGroup("Patched point station") %>%
+		clearGroup("Site → Station links")
+
+	  showNotification("All points cleared (centroids preserved)", type = "warning")
+	})
+
+	# ---------------------------------------------------
+	# Undo last polygon
+	# - Removes most recently added polygon and its centroid
+	# ---------------------------------------------------
+	observeEvent(input$undo_poly, {
+
+	  if (!is.null(rv$polys) && nrow(rv$polys) > 0) {
+
+		# Remove last polygon
+		rv$polys <- rv$polys[-nrow(rv$polys), ]
+		
+		# Remove corresponding centroid (1:1 relationship)
+		if (!is.null(rv$centroids) && nrow(rv$centroids) > 0) {
+		  rv$centroids <- rv$centroids[-nrow(rv$centroids), ]
+		}
+
+		rv$result <- NULL
+		
+		# Clear polygon + point layer
+		leafletProxy("map") %>%
+		  clearGroup("polygons") %>%
+		  clearGroup("points")
+
+		showNotification("Last polygon removed", type = "message")
+	  }
+	})
+
+	# ---------------------------------------------------
+	# Clear all polygons and centroids
+	# ---------------------------------------------------
+	observeEvent(input$clear_polys, {
+
+	  rv$polys <- NULL
+	  rv$centroids <- NULL
+
+	  rv$result <- NULL
+	  rv$stations_sf <- NULL
+	  rv$lines_sf <- NULL
+	  
+	  # Clear polygon-related layer
+	  leafletProxy("map") %>%
+		clearGroup("polygons") %>%
+		clearGroup("centroids")
+
+	  showNotification("All polygons cleared", type = "warning")
+	})
+
+	# ---------------------------------------------------
+	# File input handler (CSV or zipped shapefile)
+	# - Reads spatial data and stores it in reactive values
+	# ---------------------------------------------------
+
+	observeEvent(input$file,{
+
+	  ext <- tools::file_ext(input$file$name)
+	  
+	# ---------------------------------------------------
+	# Case 1: CSV file (point data)
+	# ---------------------------------------------------
+	  if (ext == "csv") {
+
+		df <- read_csv(input$file$datapath, quote = "")
+		
+		# Convert to spatial format
+		sfobj <- st_as_sf(df, coords = c("lon","lat"), crs = 4326, remove = FALSE)
+		
+		# Extract coordinates for mappin
+		coords <- st_coordinates(sfobj)
+		sfobj$lon <- coords[,1]
+		sfobj$lat <- coords[,2]
+		
+		# Add metadata field
+		sfobj$source <- "file"
+		sfobj$order <- Sys.time() + runif(nrow(sfobj), 0, 1)
+		
+		# Store and deduplicate
+		rv$pts_file <- dplyr::bind_rows(rv$pts_file, sfobj)
+
+		rv$pts_file <- rv$pts_file %>%
+		  dplyr::distinct(lon, lat, source, .keep_all = TRUE)
+
+	# ---------------------------------------------------
+	# Case 2: ZIP file (expected shapefile)
+	# ---------------------------------------------------
+	  } else if (ext == "zip") {
+
+	# Unzip to temporary directory (prevents conflicts)
+	unzip_dir <- tempfile(pattern = "upload_")
+	dir.create(unzip_dir)
+	unzip(input$file$datapath, exdir = unzip_dir)
+
+	# Check for shapefile 
+	shp_files <- list.files(
+	  unzip_dir,
+	  pattern = "\\.shp$",
+	  full.names = TRUE
+	)
+
+	if (length(shp_files) == 0) {
+	  stop("No .shp file found inside zip archive")
+	}
+
+	if (length(shp_files) > 1) {
+	  stop("Multiple shapefiles found in zip — please zip only one shapefile")
+	}
+
+	shp_path <- shp_files[1]
+
+		# Validate required shapefile components
+		required_ext <- c(".shp", ".shx", ".dbf")
+		base <- tools::file_path_sans_ext(shp_path)
+
+		missing_files <- required_ext[
+		  !file.exists(paste0(base, required_ext))
+		]
+
+		if (length(missing_files) > 0) {
+		  stop(paste(
+			"Invalid shapefile: missing components:",
+			paste(missing_files, collapse = ", ")
+		  ))
+		}
+
+		# Read shapefile
+		sfobj <- tryCatch(
+		  suppressWarnings(
+			st_read(shp_path, quiet = TRUE, options = c("ENCODING=UTF-8"))
+		  ),
+		  error = function(e) stop("Failed to read shapefile")
+		)
+
+		# Ensure CRS is WGS84
+		if (!is.na(st_crs(sfobj))) {
+		  sfobj <- st_transform(sfobj, 4326)
+		}
+
+		# Determine geometry type (points vs polygons)
+		geom_type <- unique(sf::st_geometry_type(sfobj))
+
+		# ---------------------------------------------------
+		# POINT geometries
+		# ---------------------------------------------------
+		if (all(geom_type %in% c("POINT", "MULTIPOINT"))) {
+
+		  coords <- st_coordinates(sfobj)
+		  sfobj$lon <- coords[,1]
+		  sfobj$lat <- coords[,2]
+
+		  
+		  sfobj$source <- "file"
+		  sfobj$order <- Sys.time() + runif(nrow(sfobj), 0, 1)
+
+		rv$pts_file <- dplyr::bind_rows(rv$pts_file, sfobj)
+
+		# Store and deduplicat based on coordinates + source
+		rv$pts_file <- rv$pts_file %>%
+		  dplyr::distinct(lon, lat, source, .keep_all = TRUE)
+		
+		# ---------------------------------------------------
+		# POLYGON geometries
+		# ---------------------------------------------------
+		} else if (all(geom_type %in% c("POLYGON", "MULTIPOLYGON"))) {
+
+		#  Store polygons (remove duplicates)
+		rv$polys <- dplyr::bind_rows(rv$polys, sfobj)
+
+		rv$polys <- rv$polys %>%
+		  dplyr::mutate(geom_key = sf::st_as_text(geometry)) %>%
+		  dplyr::distinct(geom_key, .keep_all = TRUE) %>%
+		  dplyr::select(-geom_key)
+
+
+		  # Create centroids for polygon features
+		  sfobj <- sf::st_make_valid(sfobj)	  
+
+		  cent <- suppressWarnings(sf::st_point_on_surface(sfobj))
+		  coords <- st_coordinates(cent)
+		  cent$lon <- coords[,1]
+		  cent$lat <- coords[,2]		  
+		  
+		# Tag as centroid data
+		cent$source <- "polygon_centroid"
+
+		# Unique ID for deduplication
+		cent$centroid_id <- paste0(
+		  round(cent$lon, 6), "_",
+		  round(cent$lat, 6)
+		)
+
+		cent$order <- Sys.time() + runif(nrow(cent), 0, 1)
+
+	# Store centroids (avoid duplicates)
+	rv$centroids <- if (is.null(rv$centroids)) {
+
+	  cent
+
+	} else {
+
+	  # prevent duplicates
+	  if (!"centroid_id" %in% names(rv$centroids)) {
+		rv$centroids$centroid_id <- NA_character_
+	  }
+
+	  new_cent <- cent[!(cent$centroid_id %in% rv$centroids$centroid_id), ]
+
+	  if (nrow(new_cent) > 0) {
+		dplyr::bind_rows(rv$centroids, new_cent)
+	  } else {
+		rv$centroids
+	  }
+	}
+	
+	rv$centroids <- rv$centroids %>%
+	  dplyr::distinct(centroid_id, .keep_all = TRUE)
+
+
+		}
+
+	  }
+
+	})
+
+  # Stop observer - inform user that cancellation is in progress (currently does not work)
+	#observeEvent(input$stop,{
+	  #rv$stop <- TRUE
+	  #showNotification(
+		#"Stop requested. Finishing current site...",
+		#type = "warning",
+		#duration = 5
+	  #)
+	#})
+
+	# ---------------------------------------------------
+	# MASTER map redraw observer
+	# - Automatically updates map whenever inputs change
+	# - Handles ALL input geometries (points + polygons + centroids)
+	# ---------------------------------------------------
+	observe({
+
+	  proxy <- leafletProxy("map")
+
+	# Always clear dynamic layers before redraw
+	proxy %>%
+	  clearGroup("centroids") %>%
+	  clearGroup("polygons")
+
+	  # # If no data exists, stop here (map cleared)
+	  if (is.null(rv$pts_manual) && is.null(rv$pts_file) && is.null(rv$polys)) {
+		return(NULL)
+	  }
+
+
+	# ---------------------------------------------------
+	# Combine input points (manual + file)
+	# ---------------------------------------------------
+	pts_combined <- dplyr::bind_rows(
+	  rv$pts_manual,
+	  rv$pts_file
+	)
+
+	# Keep centroids separate
+	centroids <- rv$centroids
+	
+	  m <- leafletProxy("map")
+
+	# ---------------------------------------------------
+	# Draw polygons (if present)
+	# ---------------------------------------------------
+	  if (!is.null(rv$polys) && nrow(rv$polys) > 0) {
+		m <- m %>%
+		addPolygons(
+		  data = rv$polys,
+		  color = if (isTRUE(input$cb_mode)) "#0072B2" else "blue",
+		  weight = 2,
+		  fillOpacity = 0.2,
+		  group = "polygons"
+		)
+	  }
+
+	# ---------------------------------------------------
+	# Draw lines (only if geometry is LINESTRING)
+	# - Defensive check prevents crashes on bad geometry
+	# ---------------------------------------------------
+	  # ---- Lines (SAFE geometry check)
+	  if (!is.null(pts_combined) && inherits(pts_combined, "sf") && nrow(pts_combined) > 0) {
+
+		gtypes <- sf::st_geometry_type(pts_combined)
+
+		if (any(gtypes %in% c("LINESTRING","MULTILINESTRING"))) {
+		  m <- m %>%
+			addPolylines(
+			  data = pts_combined,
+			  color = if (isTRUE(input$cb_mode)) "#0072B2" else "blue",
+			  weight = 2,
+			  group = "lines"
+			)
+		}
+	  }
+
+	# ---------------------------------------------------
+	# Draw input points (manual + file)
+	# - Includes strong safety checks
+	# ---------------------------------------------------
+	if (!is.null(pts_combined) &&
+		inherits(pts_combined, "sf") &&
+		nrow(pts_combined) > 0 &&
+		all(c("lon", "lat") %in% names(pts_combined))) {
+
+	  # Remove points with missing coordinates
+	  pts_draw <- pts_combined[!is.na(pts_combined$lon) & !is.na(pts_combined$lat), ]
+
+	  if (nrow(pts_draw) > 0) {
+
+		m <- m %>%
+		  addCircleMarkers(
+			data = pts_draw,
+			lng = ~lon,
+			lat = ~lat,
+			radius = 5,
+			color = if (isTRUE(input$cb_mode)) "#D55E00" else "red",
+			fillColor = if (isTRUE(input$cb_mode)) "#D55E00" else "red",
+			fillOpacity = 0.9,
+			group = "points"
+		  )
+	  }
+	}
+
+	# ---------------------------------------------------
+	# Draw polygon centroids (separate from points)
+	# ---------------------------------------------------	
+	if (!is.null(rv$centroids) &&
+		inherits(rv$centroids, "sf") &&
+		nrow(rv$centroids) > 0 &&
+		all(c("lon", "lat") %in% names(rv$centroids))) {
+
+	  m <- m %>%
+		addCircleMarkers(
+		  data = rv$centroids,
+		  lng = ~lon,
+		  lat = ~lat,
+		  radius = 5,
+		  color = if (isTRUE(input$cb_mode)) "#D55E00" else "red",
+		  fillColor = if (isTRUE(input$cb_mode)) "#D55E00" else "red",
+		  fillOpacity = 0.9,
+		  group = "centroids"
+		)
+	}
+
+	})
+
+	# ---------------------------------------------------
+	# Open output folder button
+	# - Opens directory in OS file explorer
+	# - Works across Windows, Mac, Linux
+	# ---------------------------------------------------
+	observeEvent(input$open_folder, {
+
+	  req(input$outdir)
+
+	  path <- normalizePath(input$outdir)
+
+	  # Validate directory exists
+	  if (!dir.exists(path)) {
+		showNotification("Directory does not exist", type = "error")
+		return(NULL)
+	  }
+
+	  # Cross-platform handling
+	  if (.Platform$OS.type == "windows") {
+		shell.exec(path)
+	  } else if (Sys.info()[["sysname"]] == "Darwin") {
+		system2("open", path)
+	  } else {
+		system2("xdg-open", path)
+	  }
+
+	})
+
+	# ---------------------------------------------------
+	# MAIN processing trigger
+	# - Runs when user clicks "Run"
+	# - Validates all inputs before starting downloads
+	# ---------------------------------------------------
+    observeEvent(input$run,{
+	
+	# Get system start time for run
+	run_start_time <- Sys.time()
+	
+	# User notification showing force reprocessing is enabled
+	if (isTRUE(input$ignore_manifest)) {
+
+	  showNotification(
+		"Force reprocess enabled: all matching sites will be downloaded again",
+		type = "warning",
+		duration = 5
+	  )
+
+	}
+	
+	# Combine all spatial inputs
+	pts <- bind_rows(
+	  rv$pts_manual,
+	  rv$pts_file,
+	  rv$centroids
+	)
+	
+
+	# ---------------------------------------------------
+	# Validation checks BEFORE processing
+	# Prevents API calls, crashes, or invalid outputs
+	# ---------------------------------------------------
+
+	# Output directory validation
+	outdir_val <- trimws(input$outdir)
+
+	if (is.null(outdir_val) || nchar(outdir_val) == 0 || 
+		tolower(outdir_val) == "output path") {
+
+	  showNotification("Please provide a valid output directory path", type = "error")
+	  return(NULL)
+	}
+	
+	# Check if parent directory exists
+	parent_dir <- dirname(outdir_val)
+
+	if (!dir.exists(parent_dir)) {
+	  showNotification("The specified path does not exist", type = "error")
+	  return(NULL)
+	}
+	
+	# Email validation and format check
+	email_val <- input$email
+
+	if (is.null(email_val) || nchar(trimws(email_val)) == 0) {
+	  showNotification("Email is required", type = "error")
+	  return(NULL)
+	}
+	
+	if (!grepl("@", input$email)) {
+	  showNotification("Please enter a valid email address", type = "error")
+	  return(NULL)
+	}
+
+	# Start and end date validations
+	if (is.null(input$start) || length(input$start) == 0 || is.na(input$start)) {
+	  showNotification("Start date is required", type = "error")
+	  return(NULL)
+	}
+
+	if (is.null(input$end) || length(input$end) == 0 || is.na(input$end)) {
+	  showNotification("End date is required", type = "error")
+	  return(NULL)
+	}
+
+	if (input$start > input$end) {
+	  showNotification("Start date must be before end date", type = "error")
+	  return(NULL)
+	}
+
+
+	# Coordinate validation
+	if (any(is.na(pts$lat)) || any(is.na(pts$lon))) {
+	  showNotification("Invalid coordinates detected", type = "error")
+	  return(NULL)
+	}
+
+	if (any(pts$lat < -90 | pts$lat > 90)) {
+	  showNotification("Latitude must be between -90 and 90", type = "error")
+	  return(NULL)
+	}
+
+	if (any(pts$lon < -180 | pts$lon > 180)) {
+	  showNotification("Longitude must be between -180 and 180", type = "error")
+	  return(NULL)
+	}	
+
+	# ---------------------------------------------------
+	# Initialise processing state
+	# ---------------------------------------------------
+    #rv$stop <- FALSE
+	
+	# Resume from fail or exit
+	manifest_file <- file.path(
+	  input$outdir,
+	  "silo_download_manifest.csv"
+	)
+
+	if (file.exists(manifest_file)) {
+
+	  manifest <- tryCatch(
+		read.csv(
+		  manifest_file,
+		  stringsAsFactors = FALSE
+		),
+		error = function(e) NULL
+	  )
+	  
+	if (!is.null(manifest)) {
+
+	  if (!"timestamp" %in% names(manifest)) {
+		manifest$timestamp <- NA_character_
+	  }
+
+	  if (!"elapsed_sec" %in% names(manifest)) {
+		manifest$elapsed_sec <- NA_real_
+	  }
+
+	}
+
+	} else {
+
+	  manifest <- data.frame(
+		site_id = character(),
+		start_date = character(),
+		end_date = character(),
+		format = character(),
+		datatype = character(),
+		status = character(),
+		timestamp = character(),
+		elapsed_sec = numeric(),
+		stringsAsFactors = FALSE
+	  )
+
+	}
+	
+	# clean duplicates from the manifest
+	if (!is.null(manifest) && nrow(manifest) > 0) {
+
+	if (!"elapsed_sec" %in% names(manifest)) {
+	  manifest$elapsed_sec <- NA_real_  
+	 }
+  
+	  manifest <- manifest[
+		!duplicated(
+		  paste(
+			manifest$site_id,
+			manifest$start_date,
+			manifest$end_date,
+			manifest$format,
+			manifest$datatype,
+			manifest$status
+		  )
+		),
+	  ]
+
+	}
+
+	# Resume helper functions
+	site_completed <- function(site_id) {
+
+	  if (is.null(manifest) || nrow(manifest) == 0) {
+		return(FALSE)
+	  }
+
+	  any(
+		manifest$site_id == site_id &
+		manifest$start_date == as.character(input$start) &
+		manifest$end_date == as.character(input$end) &
+		manifest$format == input$format &
+		manifest$datatype == input$datatype &
+		manifest$status == "completed"
+	  )
+	}
+
+
+	mark_completed <- function(site_id) {
+
+	  manifest <<- rbind(
+		manifest,
+		data.frame(
+		  site_id = site_id,
+		  start_date = as.character(input$start),
+		  end_date = as.character(input$end),
+		  format = input$format,
+		  datatype = input$datatype,
+		  status = "completed",
+		  timestamp = format(
+		    Sys.time(),
+		    "%Y-%m-%d %H:%M:%S"
+		  ),
+		  elapsed_sec = round(
+		    as.numeric(
+			  difftime(
+			    Sys.time(),
+			    run_start_time,
+			    units = "secs"
+			  )
+		    ),
+		    1
+		  ),
+		  stringsAsFactors = FALSE
+		)
+	  )
+
+	  write.csv(
+		manifest,
+		manifest_file,
+		row.names = FALSE
+	  )
+	}
+	
+	# Create output directories
+	dir.create(input$outdir, recursive = TRUE, showWarnings = FALSE)
+
+	# Top-level directories
+	standard_dir <- file.path(input$outdir, "standard")
+	apsim_dir <- file.path(input$outdir, "apsim")
+
+	dir.create(standard_dir, showWarnings = FALSE)
+	dir.create(apsim_dir, showWarnings = FALSE)
+
+	# Subdirectories (patch + grid)
+	dirs <- list(
+	  standard_patch = file.path(standard_dir, "patch"),
+	  standard_drill = file.path(standard_dir, "grid"),
+	  apsim_patch = file.path(apsim_dir, "patch"),
+	  apsim_drill = file.path(apsim_dir, "grid")
+	)
+	
+	# Create required output directories and subdirectories at output location
+	lapply(dirs, function(d) dir.create(d, showWarnings = FALSE))
+
+	# ---------------------------------------------------
+	# Fetch SILO station metadata
+	# - Retrieves list of stations used for nearest-neighbour matching
+	# ---------------------------------------------------
+	stations <- fetch_stations()
+
+	# Combine all input spatial points
+	pts <- bind_rows(
+	  rv$pts_manual,
+	  rv$pts_file,
+	  rv$centroids
+	)
+
+	# ---------------------------------------------------
+	# Ensure coordinate systems match
+	# - Transforms user inputs to same CRS as state boundaries
+	# ---------------------------------------------------
+	pts <- sf::st_transform(pts, sf::st_crs(aus_states))
+
+	# Warn if both 'id' and 'name' columns exist
+	# App prioritises 'id' for naming out
+	if (!is.null(pts) && is.data.frame(pts)) {
+	  cols <- names(pts)
+
+	  if ("id" %in% cols && "name" %in% cols) {
+		showNotification(
+		  "Both 'id' and 'name' fields detected — using 'id' for site naming and outputs",
+		  type = "message",
+		  duration = 5
+		)
+	  }
+	}
+
+	# Spatial join (assign state to each point)
+	# Adds state name and abbreviation from polygon layer
+	pts_with_state <- sf::st_join(
+	  pts,
+	  aus_states[, c("name", "abbr")],
+	  left = TRUE
+	)
+
+	# ---------------------------------------------------
+	# Ensure every site has a valid ID
+	# - Uses id if present
+	# - Falls back to 'name'
+	# - Otherwise auto-generates site_X
+	# ---------------------------------------------------
+	if (!"id" %in% names(pts_with_state)) {
+	  pts_with_state$id <- NA
+	}
+
+	if ("name" %in% names(pts_with_state)) {
+	  pts_with_state$id[is.na(pts_with_state$id)] <- pts_with_state$name[is.na(pts_with_state$id)]
+	}
+
+	# Fill any remaining missing ids
+	missing_idx <- which(is.na(pts_with_state$id) | pts_with_state$id == "")
+	pts_with_state$id[missing_idx] <- paste0("site_", missing_idx)
+	
+
+	# Store state fields with clearer names
+	pts_with_state$state_name <- pts_with_state$name
+	pts_with_state$state_abbr <- pts_with_state$abbr
+	
+	# Helper: safely extract values (handles NULL/list edge cases)
+	safe_val <- function(x) {
+	  if (is.null(x) || length(x) == 0) return(NA_character_)
+	  if (is.list(x)) x <- unlist(x)
+	  as.character(x)[1]
+	}
+
+	# ---------------------------------------------------
+	# Core processing function (per site)
+	# - Matches nearest station
+	# - Downloads SILO data
+	# - Writes output files
+	# ---------------------------------------------------
+    process_site <- function(i){
+
+	site <- pts_with_state[i,]
+	
+	# Extract coordinates
+	coords <- sf::st_coordinates(site)
+
+	# Validate geometry (skip invalid points)
+	if (nrow(coords) == 0 || any(is.na(coords[1,]))) {
+	  cat(
+		paste(Sys.time(), "INVALID GEOMETRY:", site$id, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+	  return(NULL)
+	}
+
+	site_lon <- coords[1, 1]
+	site_lat <- coords[1, 2]
+	site_id  <- as.character(site$id)[1]
+	
+	# Find nearest SILO station - uses distance function
+	d <- dist_km(site_lat, site_lon,
+				 stations$Latitude,
+				 stations$Longitude)
+	
+	# Skip site if all distances invalid
+	if (all(is.na(d))) {
+
+	  cat(
+		paste(Sys.time(), "SKIPPED SITE (ALL DIST NA):", site_id, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	  return(NULL)
+	}
+
+	idx <- which.min(d)
+	
+	# Skip site if no valid nearest station	
+	if (length(idx) == 0 || is.na(idx)) {
+
+	  cat(
+		paste(Sys.time(), "NO NEAREST STATION:", site_id, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	  return(NULL)
+	}
+
+	# Extract station metadata
+	nearest <- stations[idx, ]
+    station_name <- clean_name(nearest$StationName)
+	station_id <- nearest$StationID
+	station_lat <- as.numeric(nearest$Latitude)
+	station_lon <- as.numeric(nearest$Longitude)
+	station_state <- as.character(nearest$State)
+	station_elevation <- as.numeric(nearest$Elevation)
+	
+	# Determine SILO output format and file type
+    file_ext <- ifelse(input$format=="apsim",".sim",".txt")
+
+	# Select correct output folder (standard vs apsim)
+	format_dir <- if (input$format == "apsim") apsim_dir else standard_dir
+
+	patch_dir <- file.path(format_dir, "patch")
+	drill_dir <- file.path(format_dir, "grid")
+
+      
+	# Allow safe cancellation before API call
+	#if (rv$stop) return(NULL)
+	
+	# ---------------------------------------------------
+	# Build API request URLs (used for QA/debugging)
+	# ---------------------------------------------------
+	patch_url_str <- NA
+	drill_url_str <- NA
+
+	if (input$datatype %in% c("patch", "both")) {
+	  patch_url_str <- paste0(
+		PATCH_URL,
+		"?format=", input$format,
+		"&station=", nearest$StationID,
+		"&start=", format(input$start,"%Y%m%d"),
+		"&finish=", format(input$end,"%Y%m%d"),
+		"&username=", input$email
+	  )
+	}
+
+	if (input$datatype %in% c("grid", "both")) {
+	  drill_url_str <- paste0(
+		DRILL_URL,
+		"?format=", input$format,
+		"&lat=", round(site_lat,4),
+		"&lon=", round(site_lon,4),
+		"&start=", format(input$start,"%Y%m%d"),
+		"&finish=", format(input$end,"%Y%m%d"),
+		"&username=", input$email
+	  )
+	}
+
+	# ---------------------------------------------------
+	# PATCH request (station data)
+	# ---------------------------------------------------
+	if (input$datatype %in% c("patch", "both")) {
+
+	r1 <- RETRY(
+	  "GET",
+	  PATCH_URL,
+	  query = list(
+		format=input$format,
+		station=nearest$StationID,
+		start=format(input$start,"%Y%m%d"),
+		finish=format(input$end,"%Y%m%d"),
+		username=input$email
+	  ),
+	  timeout(30),
+	  times = 3,          
+	  pause_base = 1      
+	)
+
+	patch_file_path <- file.path(patch_dir, paste0(station_name, "_", station_id, file_ext))
+
+	patch_txt <- try(content(r1, "text"), silent = TRUE)
+
+	# Handle failed or empty response
+	if (inherits(patch_txt, "try-error") || is.null(patch_txt) || nchar(patch_txt) == 0) {
+
+	  cat(
+		paste(Sys.time(), "PATCH FAILED:", station_name, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	} else {
+	
+	# Write output file
+	  tryCatch({
+		writeLines(patch_txt, patch_file_path)
+	  }, error = function(e) {
+		cat(
+		  paste(Sys.time(), "WRITE FAILED:", patch_file_path, "\n"),
+		  file = file.path(input$outdir, "error_log.txt"),
+		  append = TRUE
+		)
+	  })
+
+	 }
+	}
+
+	# ---------------------------------------------------
+	# Grid Point request (formerly data drill data)
+	# ---------------------------------------------------
+	  #if (rv$stop) return(NULL)
+
+	  if (input$datatype %in% c("grid", "both")) {
+
+	r2 <- RETRY(
+	  "GET",
+	  DRILL_URL,
+	  query = list(
+		format=input$format,
+		lat = round(site_lat, 4),
+		lon = round(site_lon, 4),
+		start=format(input$start,"%Y%m%d"),
+		finish=format(input$end,"%Y%m%d"),
+		username=input$email
+	  ),
+	  timeout(30),
+	  times = 3,
+	  pause_base = 1
+	)
+
+	drill_file_path <- file.path(drill_dir, paste0(site_id, "_site", file_ext))
+
+	drill_txt <- try(content(r2, "text"), silent = TRUE)
+
+	# Extract site elevation from drill_txt (grid data)
+	site_elev_m <- NA_real_
+	
+	if (!inherits(drill_txt, "try-error") && !is.null(drill_txt)) {
+	  
+	  lines <- strsplit(drill_txt, "\n")[[1]]
+
+	  # Look for elevation line (robust regex)
+	  elev_line <- grep("elevation|Elevation", lines, value = TRUE)
+
+	  if (length(elev_line) > 0) {
+
+		# Extract numeric value
+		elev_val <- regmatches(
+		  elev_line[1],
+		  regexpr("[0-9]+\\.?[0-9]*", elev_line[1])
+		)
+
+		site_elev_m <- suppressWarnings(as.numeric(elev_val))
+	  }
+	}
+
+	# Handle failed response
+	if (inherits(drill_txt, "try-error") || is.null(drill_txt) || nchar(drill_txt) == 0) {
+
+	  cat(
+		paste(Sys.time(), "DRILL FAILED:", site_id, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	} else {
+
+	  tryCatch({
+		writeLines(drill_txt, drill_file_path)
+	  }, error = function(e) {
+		cat(
+		  paste(Sys.time(), "WRITE FAILED:", drill_file_path, "\n"),
+		  file = file.path(input$outdir, "error_log.txt"),
+		  append = TRUE
+		)
+	  })
+
+	 }
+    }
+	  
+	# Define format
+	format_out <- input$format
+
+	# ---------------------------------------------------
+	# Store output file paths for summary table
+	# ---------------------------------------------------
+	patch_file <- NA
+	drill_file <- NA
+
+	# If PATCH was run
+	if (input$datatype %in% c("patch", "both")) {
+	  patch_file <- file.path(patch_dir, paste0(station_name, "_", station_id, file_ext))
+	}
+
+	# If grid was run
+	if (input$datatype %in% c("grid", "both")) {
+	  drill_file <- file.path(drill_dir, paste0(site_id, "_site", file_ext))
+	}
+
+	# ---------------------------------------------------
+	# Build output record (one row per site)
+	# - Captures site info, station match, distances
+	# - Also stores file paths and API URLs
+	# ---------------------------------------------------
+	data.frame(
+	
+	  # Site information
+	  id = site_id,
+	  lat = site_lat,
+	  lon = site_lon,
+	  site_elev_m = site_elev_m,
+
+	  site_state = safe_val(site$state_abbr),
+	  site_state_name = safe_val(site$state_name),
+
+	  # Matched station information
+	  station = as.character(station_name),
+	  station_id = as.character(station_id),
+	  station_state = station_state,
+	  station_elev_m = station_elevation,
+
+	  # Station coordinates
+	  station_lat_dd = round(station_lat, 4),
+	  station_lon_dd = round(station_lon, 4),
+	  
+	  # Distance from site → station
+	  dist_km = if (all(is.na(d))) NA_real_ else round(min(d, na.rm = TRUE), 1),
+	  
+	  # Output file metadata
+	  format = format_out,
+	  patch_file_path = patch_file,
+	  drill_file_path = drill_file,
+	  
+	  # API request tracking (QA/audit)
+	  patch_url = patch_url_str,
+	  drill_url = drill_url_str,
+
+	  stringsAsFactors = FALSE
+	)
+  }
+
+	# ---------------------------------------------------
+	# Sequential processing loop (C Iterates through all sites 
+	# - Updates progress bar
+	# - Calls process_site() for each site
+	# ---------------------------------------------------
+	n <- nrow(pts_with_state)
+
+	withProgress(message = "Processing", value = 0, {
+
+	# Pre-allocate list to store results
+	res_list <- vector("list", n)
+
+	for (i in seq_len(n)) {
+
+    # Allow Shiny to process UI events
+    later::run_now(timeout = 0)
+	Sys.sleep(0.1)
+	
+	#if (isTRUE(rv$stop)) {
+	  #showNotification(
+		#paste(
+		  #"Processing stopped at site",
+		  #i - 1,
+		  #"of",
+		  #n
+		#),
+		#type = "warning",
+		#duration = 5
+	  #)
+	  #break
+	#}
+
+    # Extract current site - Used for progress + validation (no API call yet)
+	site <- pts_with_state[i,]
+	
+	coords <- sf::st_coordinates(site)
+	
+	# Skip invalid geometry
+	if (nrow(coords) == 0 || any(is.na(coords[1,]))) {
+	  next
+	}
+	site_lon <- coords[1, 1]
+	site_lat <- coords[1, 2]
+	site_id  <- as.character(site$id)[1]
+
+	# Resume completed downloads unless user forces reprocessing
+	if (!isTRUE(input$ignore_manifest) &&
+		site_completed(site_id)) {
+
+	  message(
+		paste(
+		  "Skipping completed site:",
+		  site_id
+		)
+	  )
+
+	  next
+	}
+
+    # ---------------------------------------------------
+    # Find nearest station (quick calculation)
+    # - Used for progress display only
+    # ---------------------------------------------------
+	d <- dist_km(site_lat, site_lon,
+				 stations$Latitude,
+				 stations$Longitude)
+
+	# Skip if distances invalid
+	if (all(is.na(d))) {
+
+	  cat(
+		paste(Sys.time(), "SKIPPED SITE (ALL DIST NA):", site_id, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	  next
+	}
+
+	idx <- which.min(d)
+
+	# Skip if no nearest station found
+	if (length(idx) == 0 || is.na(idx)) {
+
+	  cat(
+		paste(Sys.time(), "NO NEAREST STATION:", site_id, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	  next
+	}
+
+	# Extract station info for progress display
+	nearest <- stations[idx, ]
+	station_name <- clean_name(nearest$StationName)
+	station_id <- nearest$StationID
+	station_lat <- as.numeric(nearest$Latitude)
+	station_lon <- as.numeric(nearest$Longitude)
+	station_state <- as.character(nearest$State)
+	station_elevation <- as.numeric(nearest$Elevation)
+	
+	# Update progress bar
+	incProgress(
+	  1 / n,
+	  detail = paste("Downloading: Site", i, "/", n,
+					 "| Station: ", station_name)
+	)
+
+    # Check for stop BEFORE processing site
+    #if (rv$stop) {
+      #showNotification(
+        #paste("Processing cancelled at site", i - 1, "of", n),
+        #type = "warning"
+      #)
+      #break
+    #}
+
+    # ---------------------------------------------------
+    # Run core processing function
+    # - This performs API calls and file writing
+    # ---------------------------------------------------
+	res <- tryCatch(
+	  process_site(i),
+	  error = function(e) {
+		cat(
+		  paste(Sys.time(), "PROCESS_SITE ERROR:", e$message, "\n"),
+		  file = file.path(input$outdir, "error_log.txt"),
+		  append = TRUE
+		)
+		NULL
+	  }
+	)
+	
+	# Log failure (extra safeguard)
+	if (inherits(res, "try-error")) {
+	cat(
+	  paste(Sys.time(), "DRILL FAILED:", site_id, "\n"),
+	  file = file.path(input$outdir, "error_log.txt"),
+	  append = TRUE
+	)
+}
+
+    # ---------------------------------------------------
+    # Store valid results
+    # - Ensures consistent structure across all sites
+    # ---------------------------------------------------
+	if (!inherits(res, "try-error") && !is.null(res)) {
+
+	# Define expected output columns
+	expected_cols <- c(
+	  "id","lat","lon", "site_elev_m",
+	  "station","station_id","station_state","station_elev_m",
+	  "station_lat_dd","station_lon_dd",
+	  "dist_km","format",
+	  "patch_file_path",
+	  "drill_file_path",
+	  "patch_url",
+	  "drill_url"
+	)
+
+	  # Add any missing columns as NA
+	  missing <- setdiff(expected_cols, names(res))
+	  for (col in missing) res[[col]] <- NA
+
+	  # Reorder columns consistently
+	  res <- res[, expected_cols, drop = FALSE]
+	  
+	  # Create live summary file for resuming downloads
+	tryCatch(
+
+	  mark_completed(site_id),
+
+	  error = function(e) {
+
+		cat(
+		  paste(
+			Sys.time(),
+			"MANIFEST ERROR:",
+			e$message,
+			"\n"
+		  ),
+		  file = file.path(
+			input$outdir,
+			"error_log.txt"
+		  ),
+		  append = TRUE
+		)
+
+	  }
+	)
+
+	  summary_file <- file.path(
+	    input$outdir,
+	    "silo_station_summary.csv"
+	  )
+
+	  write.table(
+	    res,
+	    file = summary_file,
+	    sep = ",",
+	    row.names = FALSE,
+	    col.names = !file.exists(summary_file),
+	    append = file.exists(summary_file)
+	  )
+	  
+	  # Store  in results list
+	  res_list[[i]] <- res
+	}
+  }
+})
+
+	# ---------------------------------------------------
+	# Clean results list
+	# - Remove NULL entries from failed/skipped sites
+	# ---------------------------------------------------
+	res_list <- res_list[!sapply(res_list, is.null)]
+	
+	# If no valid results → stop
+	if (length(res_list) == 0) {
+	  showNotification("No valid results returned", type = "error")
+	  return(NULL)
+	}
+		
+	# Combine all rows into single data frame
+	# Safe bind (prevents crash if inconsistent st
+
+	safe_rows <- tryCatch({
+	  dplyr::bind_rows(res_list)
+	}, error = function(e) {
+
+	  # Log failure
+	  cat(
+		paste(Sys.time(), "BIND_ROWS FAILED:", e$message, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	  return(NULL)
+	})
+	
+	# Store final results in reactive storage
+	rv$result <- safe_rows
+
+	# Ensure elevation column always exists (prevents map crashes)
+	if (!"site_elev_m" %in% names(rv$result)) {
+	  rv$result$site_elev_m <- NA_real_
+	}	
+	
+	if (!is.null(rv$result) && nrow(rv$result) > 0) {
+		
+	# Zoom map to show all result points
+	  leafletProxy("map") %>%
+		fitBounds(
+		  lng1 = min(rv$result$lon, na.rm = TRUE),
+		  lat1 = min(rv$result$lat, na.rm = TRUE),
+		  lng2 = max(rv$result$lon, na.rm = TRUE),
+		  lat2 = max(rv$result$lat, na.rm = TRUE)
+		)
+
+	}
+	
+	# If only one site → zoom closer	
+	if (nrow(rv$result) == 1) {
+	  leafletProxy("map") %>%
+		setView(
+		  lng = rv$result$lon[1],
+		  lat = rv$result$lat[1],
+		  zoom = 10
+		)
+	}
+
+	
+	# Create station + line layers
+	if (!is.null(rv$result) && nrow(rv$result) > 0) {
+
+	  # Stations layer (unique)
+	  stations_df <- rv$result %>%
+		dplyr::distinct(
+		  station_id,
+		  station,
+		  station_state,
+		  station_lat_dd,
+		  station_lon_dd,
+		  station_elev_m
+		)
+
+	  rv$stations_sf <- sf::st_as_sf(
+		stations_df,
+		coords = c("station_lon_dd", "station_lat_dd"),
+		crs = 4326,
+		remove = FALSE
+	  )
+
+	  # Site → station lines
+	  line_list <- lapply(seq_len(nrow(rv$result)), function(i) {
+
+		r <- rv$result[i,]
+
+		coords <- matrix(
+		  c(
+			r$lon, r$lat,
+			r$station_lon_dd, r$station_lat_dd
+		  ),
+		  ncol = 2,
+		  byrow = TRUE
+		)
+
+		sf::st_linestring(coords)
+	  })
+
+	rv$lines_sf <- tryCatch({
+
+	  sf::st_sf(
+		rv$result,
+		geometry = sf::st_sfc(line_list, crs = 4326)
+	  )
+
+	}, error = function(e) {
+
+	  cat(
+		paste(Sys.time(), "LINE CREATION FAILED:", e$message, "\n"),
+		file = file.path(input$outdir, "error_log.txt"),
+		append = TRUE
+	  )
+
+	  NULL
+	})
+	  
+		# Precompute colours (distance-based)
+		rv$lines_sf$link_col <- get_link_color(
+		  rv$lines_sf$dist_km,
+		  input$cb_mode
+		)
+	}
+
+	# Reactive map rendering updates automatically (responds to QA toggle)
+	observe({
+
+	  # Clear map if no results
+	  if (is.null(rv$result) || nrow(rv$result) == 0) {
+
+		leafletProxy("map") %>%
+		  clearGroup("Grid point for site") %>%
+		  clearGroup("Patched point station") %>%
+		  clearGroup("Site → Station links")
+
+		return(NULL)
+	  }
+
+	
+	# Recalculate colours when mode changes
+	rv$lines_sf$link_col <- get_link_color(
+	  rv$lines_sf$dist_km,
+	  input$cb_mode
+	)
+
+	# Clear old layers
+	m <- leafletProxy("map") %>%
+	clearGroup("Grid point for site") %>%
+	clearGroup("Patched point station") %>%
+	clearGroup("Site → Station links")
+
+
+	# ---------------------------------------------------
+	# Add site points
+	# ---------------------------------------------------
+	  m <- m %>%
+		addCircleMarkers(
+		  data = rv$result,
+		  layerId = ~id,
+		  lng = ~lon,
+		  lat = ~lat,
+		  color = ~if (isTRUE(input$cb_mode)) "#E69F00" else "blue",
+		  radius = if (isTRUE(input$qa_mode)) 6 else 5,
+		  fillOpacity = 0.9,
+		  group = "Grid point for site",
+
+		# Hover tooltip
+		label = lapply(seq_len(nrow(rv$result)), function(i) {
+		  htmltools::HTML(
+			paste0(
+			  "<b>Site:</b> ", rv$result$id[i],
+			  "<br><b>Station:</b> ", rv$result$station[i],
+			  "<br><b>Distance km:</b> ", round(rv$result$dist_km[i], 1),
+			  "<br><b>Site elevation (m):</b> ",
+			  ifelse(is.na(rv$result$site_elev_m[i]), "NA", rv$result$site_elev_m[i]),
+			  "<br><b>Station elevation (m):</b> ", rv$result$station_elev_m[i]
+			)
+		  )
+		}),
+		labelOptions = labelOptions(
+		  direction = "auto",
+		  style = list(
+			"font-size" = "12px",
+			"background-color" = "white",
+			"padding" = "4px",
+			"border-radius" = "4px"
+		  )
+		),
+		popup = lapply(seq_len(nrow(rv$result)), function(i) {
+		  paste0(
+			"<b>Site:</b> ", rv$result$id[i],
+			"<br><b>Station:</b> ", rv$result$station[i],
+			"<br><b>Distance km:</b> ", round(rv$result$dist_km[i], 1),
+			"<br><b>Site elevation (m):</b> ",
+		    ifelse(is.na(rv$result$site_elev_m[i]), "NA", rv$result$site_elev_m[i]),
+		    "<br><b>Station elevation (m):</b> ", rv$result$station_elev_m[i]	
+		  )
+		})
+		) %>%
+
+		# ---------------------------------------------------
+		# Add station points
+		# ---------------------------------------------------
+		addCircleMarkers(
+		  data = rv$stations_sf,
+		  layerId = ~station_id,
+		  color = ~if (isTRUE(input$cb_mode)) "#0072B2" else "green",
+		  radius = if (isTRUE(input$qa_mode)) 6 else 5,
+		  fillOpacity = 0.9,
+		  group = "Patched point station",
+
+		# Hover tooltips
+		label = lapply(seq_len(nrow(rv$stations_sf)), function(i) {
+		  htmltools::HTML(
+			paste0(
+			  "<b>Station:</b> ", rv$stations_sf$station[i],
+			  "<br><b>ID:</b> ", rv$stations_sf$station_id[i],
+			  "<br><b>State:</b> ", rv$stations_sf$station_state[i],
+			  "<br><b>Elevation (m):</b> ", ifelse(is.na(rv$stations_sf$station_elev_m[i]), "NA", rv$stations_sf$station_elev_m[i])
+			)
+		  )
+		}),
+
+		labelOptions = labelOptions(
+		  direction = "auto",
+		  style = list(
+			"font-size" = "12px",
+			"background-color" = "white",
+			"padding" = "4px",
+			"border-radius" = "4px"
+		  )
+		),
+
+		# Existing popup
+		popup = lapply(seq_len(nrow(rv$stations_sf)), function(i) {
+		  paste0(
+			"<b>Station:</b> ", rv$stations_sf$station[i],
+			"<br><b>ID:</b> ", rv$stations_sf$station_id[i],
+			"<br><b>State:</b> ", rv$stations_sf$station_state[i],
+			"<br><b>Elevation (m):</b> ", ifelse(is.na(rv$stations_sf$station_elev_m[i]), "NA", rv$stations_sf$station_elev_m[i])
+		  )
+		})
+		) %>%
+
+		# ---------------------------------------------------
+		# Add site → station lines (QA-aware)
+		# ---------------------------------------------------
+		addPolylines(
+		  data = rv$lines_sf,
+		  color = ~if (isTRUE(input$qa_mode)) link_col else "orange",
+		  weight = if (isTRUE(input$qa_mode)) 2 else 1,
+		  opacity = 0.8,
+		  group = "Site → Station links",
+		  highlightOptions = highlightOptions(
+			color = "red",
+			weight = 4,
+			bringToFront = TRUE
+		  ),
+		  
+		  # Hover tooltip - click for station and site summary details
+		  label = "Click for summary details",
+		  labelOptions = labelOptions(
+			direction = "auto",
+			style = list(
+			  "font-size" = "11px",
+			  "background-color" = "white",
+			  "padding" = "3px 6px",
+			  "border-radius" = "4px"
+			)
+		  ),
+		  popup = ~paste0(
+			"<b>Site:</b> ", id,
+			"<br><b>Station:</b> ", station,
+			"<br><b>Distance (km):</b> ", dist_km,
+			"<br><br>",
+			"<b>Site coords:</b> ", round(lat,4), ", ", round(lon,4),
+			"<br><b>Site elevation (m):</b> ", ifelse(is.na(site_elev_m), "NA", site_elev_m),
+			"<br><br>",
+			"<b>Station coords:</b> ", station_lat_dd, ", ", station_lon_dd,
+			"<br><b>Station elevation (m):</b> ", station_elev_m,
+			"<br><br>",
+			"<b>Grid (Site) URL:</b><br>",
+			"<a href='", drill_url, "' target='_blank'>Open request</a>",
+			"<br><br>",		
+			"<b>PATCH (Station) URL:</b><br>",
+			"<a href='", patch_url, "' target='_blank'>Open request</a>"
+		  )
+		)
+
+	# ---------------------------------------------------
+	# Add distance labels to map (QA mode distance (km) along each link line
+	# - Positioned at midpoint between site and station
+	# ---------------------------------------------------
+	  if (isTRUE(input$qa_mode)) {
+	  
+		leafletProxy("map") %>%
+		  addLabelOnlyMarkers(
+			data = rv$result,
+			
+			# Position label at midpoint of line
+			lng = ~ (lon + station_lon_dd)/2,
+			lat = ~ (lat + station_lat_dd)/2,
+			
+			# Label text (distance) and styling options
+			label = ~paste0(dist_km, " km"),
+			labelOptions = labelOptions(
+			  noHide = TRUE,
+			  textOnly = TRUE,
+			  style = list(
+				"font-size" = "10px",
+				"font-weight" = "bold",
+				"color" = "black"
+			  )
+			),
+			group = "Site → Station links"
+		  )
+	  }
+
+	})
+	
+	# ---------------------------------------------------
+	# Map click interaction
+	# - Zooms map based on clicked feature
+	# ---------------------------------------------------
+	observeEvent(input$map_marker_click, {
+
+	  click <- input$map_marker_click
+	  req(click$id)
+
+	  # Case 1: Site clicked - zoom to site + its station
+	  selected_site <- rv$result[rv$result$id == click$id, ]
+
+	  if (nrow(selected_site) > 0) {
+
+		leafletProxy("map") %>%
+		  fitBounds(
+			lng1 = min(selected_site$lon, selected_site$station_lon_dd),
+			lat1 = min(selected_site$lat, selected_site$station_lat_dd),
+			lng2 = max(selected_site$lon, selected_site$station_lon_dd),
+			lat2 = max(selected_site$lat, selected_site$station_lat_dd)
+		  )
+
+		return(NULL)
+	  }
+
+	# Case 2: Station clicked - Zoom to all sites linked to that station
+	  selected_station <- rv$result[rv$result$station_id == click$id, ]
+
+	  if (nrow(selected_station) > 0) {
+
+		leafletProxy("map") %>%
+		  fitBounds(
+			lng1 = min(c(selected_station$lon, selected_station$station_lon_dd), na.rm = TRUE),
+			lat1 = min(c(selected_station$lat, selected_station$station_lat_dd), na.rm = TRUE),
+			lng2 = max(c(selected_station$lon, selected_station$station_lon_dd), na.rm = TRUE),
+			lat2 = max(c(selected_station$lat, selected_station$station_lat_dd), na.rm = TRUE)
+		  )
+
+	  }
+
+	})
+
+
+  })
+
+	# ---------------------------------------------------
+	# Download a summary CSV
+	# ---------------------------------------------------
+	output$download <- downloadHandler(
+      filename="silo_station_summary.csv",
+      content=function(file){
+      write_csv(rv$result,file)
+    }
+  )
+
+	# ---------------------------------------------------
+	# Download GIS GeoPackage
+	# Combines all spatial layers into one file
+	# ---------------------------------------------------
+	output$download_gpkg <- downloadHandler(
+
+	  filename = function() {
+		paste0("silo_gis_layers_", Sys.Date(), ".gpkg")
+	  },
+
+	  content = function(file) {
+
+		# Always overwrite existing file
+		if (file.exists(file)) file.remove(file)
+
+		# Convert results to spatial points
+		if (!is.null(rv$result) && nrow(rv$result) > 0) {
+
+		  results_sf <- sf::st_as_sf(
+			rv$result,
+			coords = c("lon", "lat"),
+			crs = 4326,
+			remove = FALSE
+		  )
+
+		  # Clean encoding (prevents issues)
+		  results_sf[] <- lapply(results_sf, function(x) {
+			if (is.character(x)) iconv(x, from = "UTF-8", to = "UTF-8")
+			else x
+		  })
+		}
+
+		# Combine all point sources safely
+		pts_all <- bind_rows(rv$pts_manual, rv$pts_file, rv$centroids)
+
+
+		# Write input points layer
+		if (!is.null(pts_all) && nrow(pts_all) > 0) {
+		  sf::st_write(
+			pts_all,
+			file,
+			layer = "input_points",
+			delete_layer = TRUE,
+			quiet = TRUE
+		  )
+		}
+
+		# Write polygons layer separately
+		if (!is.null(rv$polys) && nrow(rv$polys) > 0) {
+		  sf::st_write(
+			rv$polys,
+			file,
+			layer = "input_polygons",
+			append = TRUE,
+			quiet = TRUE
+		  )
+		}
+
+
+		# Write results
+		if (exists("results_sf")) {
+		  sf::st_write(
+			results_sf,
+			file,
+			layer = "results_points",
+			append = TRUE,
+			quiet = TRUE
+		  )
+		}
+
+		# Write states
+		sf::st_write(
+		  aus_states,
+		  file,
+		  layer = "states",
+		  append = TRUE,
+		  quiet = TRUE
+		)
+		
+		# Write stations
+		if (!is.null(rv$stations_sf)) {
+		  sf::st_write(
+			rv$stations_sf,
+			file,
+			layer = "stations",
+			append = TRUE,
+			quiet = TRUE
+		  )
+		}
+		
+		# Write lines
+		if (!is.null(rv$lines_sf)) {
+		  sf::st_write(
+			rv$lines_sf,
+			file,
+			layer = "site_to_station_lines",
+			append = TRUE,
+			quiet = TRUE
+		  )
+		}
+	  }
+	)
+
+
+	# Status display - shows app state (ready or completed)
+	output$status <- renderText({
+
+	  if (is.null(rv$result)) {
+		return("Ready")
+	  }
+
+	  if (isTRUE(input$ignore_manifest)) {
+
+		paste(
+		  "Completed:",
+		  nrow(rv$result),
+		  "sites | Manifest bypassed"
+		)
+
+	  } else {
+
+		paste(
+		  "Completed:",
+		  nrow(rv$result),
+		  "sites"
+		)
+
+	  }
+
+	})
+	
+	# Output directory display - shows where files were saved
+	 output$output_path <- renderText({
+	  if (is.null(rv$result)) {
+		return("Run processing to generate outputs")
+	  }
+
+	  paste0("Output directory:\n", normalizePath(input$outdir))
+	})
+ 
+}
+
+shinyApp(ui, server)

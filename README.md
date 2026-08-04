@@ -259,8 +259,9 @@ Users should acknowledge SILO as the original data source.
 ## Authors
 
 **Robert Armstrong**  
-Data Science Collaborative Research Platform
-Research Platform Fellow
+Data Science Collaborative Research Platform<br>
+Research Platform Fellow<br>
+The University of Queensland
 
 **UQ Enterprise M365 Copilot**
 

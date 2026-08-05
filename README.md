@@ -41,7 +41,7 @@ The application combines climate data retrieval, GIS visualisation, QA assessmen
 - Manual site entry
 - CSV point import
 - Zipped shapefile import
-- Point and polygon support)
+- Point and polygon support
 - Automatic polygon centroid generation
  
 ![Input Methods](figures/input_methods.png)<br>
@@ -135,8 +135,11 @@ If processing is interrupted:
 ### Weather Files
 
 ```text
-Standard Format└── .txt
-APSIM Format150└── .sim
+Grid point (site) Standard Format: SITE_name_site.txt
+Patched point (station) Standard Format: STATION_NAME_number.txt
+
+Grid point (site) APSIM Format: SITE_name_site.sim
+Patched point (station) APSIM Format: STATION_NAME_number.sim
 ```
 
 ### Summary Outputs

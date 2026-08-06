@@ -1,7 +1,5 @@
 # SILO Weather Downloader+
 
-## Overview
-
 SILO Weather Downloader+ is an R Shiny application for downloading, validating and exporting Australian climate datasets from the Queensland Government SILO (Scientific Information for Land Owners) database.
 
 This application was predominantly developed using M365 Copilot chat prompts with much interaction and editing for occasional responses with incomplete code blocks, syntax errors, and outright hallucinations regarding baseline code references.
@@ -266,14 +264,13 @@ Data Science Collaborative Research Platform<br>
 Research Platform Fellow<br>
 The University of Queensland
 
-**UQ Enterprise M365 Copilot**
-
 ---
 
 ## Acknowledgements
 
-This application extends prior work developed within:
+This application was developed with the assistance of The University of Queensland Enterprise M365 Copilot.
 
+This application extends prior work developed within:
 - INVITA-R
 - INVITA Data Management workflows
 - AAGI Spatial Platform initiatives

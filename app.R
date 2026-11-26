@@ -70,6 +70,115 @@ library(later)
 	  x
 	}
 
+# Accepted input column names (matched case-insensitively, in priority order)
+	ID_ALIASES  <- c("id", "site_name", "site", "name")
+	LAT_ALIASES <- c("lat", "latitude")
+	LON_ALIASES <- c("lon", "longitude", "long")
+
+# Optional trial columns carried through to the summary CSV
+	EXTRA_COLS <- c("site_year", "sowing_date", "harvest_date")
+
+# Return the actual column name matching the first alias found (or NULL)
+	find_col <- function(df, aliases) {
+	  hit <- match(aliases, tolower(trimws(names(df))))
+	  hit <- hit[!is.na(hit)]
+	  if (length(hit) == 0) return(NULL)
+	  names(df)[hit[1]]
+	}
+
+# Standardise site columns of an uploaded dataset
+# - 'id' is filled row by row from id, site_name, site, then name
+# - Optional trial columns are stored as text so uploads can be combined
+	standardise_sites <- function(df) {
+	  id <- rep(NA_character_, nrow(df))
+
+	  for (alias in ID_ALIASES) {
+		col <- find_col(df, alias)
+		if (is.null(col)) next
+		val <- trimws(as.character(df[[col]]))
+		val[val %in% ""] <- NA
+		id[is.na(id)] <- val[is.na(id)]
+	  }
+
+	  # Remove 'ID', 'Id' etc. (GeoPackage field names are case-insensitive)
+	  for (col in names(df)[tolower(names(df)) == "id"]) df[[col]] <- NULL
+	  df$id <- id
+
+	  for (target in EXTRA_COLS) {
+		col <- find_col(df, target)
+		if (is.null(col)) next
+		val <- as.character(df[[col]])
+		if (col != target) df[[col]] <- NULL
+		df[[target]] <- val
+	  }
+
+	  df
+	}
+
+# Remove rows that repeat the same site, location, trial details and source
+	drop_duplicate_sites <- function(x) {
+	  cols <- intersect(c("id", "lat", "lon", EXTRA_COLS, "source"), names(x))
+	  x[!duplicated(as.data.frame(x)[, cols, drop = FALSE]), ]
+	}
+
+# Build a unique, file-safe key per site: SiteName_Year, numbered only on clashes
+# - Comparison ignores case because Windows file names are case-insensitive
+	make_file_keys <- function(id, site_year = NULL) {
+	  key <- clean_name(id)
+	  key[is.na(key) | key == ""] <- "site"
+
+	  if (!is.null(site_year)) {
+		year <- clean_name(as.character(site_year))
+		has_year <- !is.na(year) & year != ""
+		key[has_year] <- paste0(key[has_year], "_", year[has_year])
+	  }
+
+	  lower <- tolower(key)
+	  clash <- lower %in% lower[duplicated(lower)]
+	  used <- lower[!clash]
+	  n <- list()
+
+	  for (i in which(clash)) {
+		k <- if (is.null(n[[lower[i]]])) 0 else n[[lower[i]]]
+		repeat {
+		  k <- k + 1
+		  candidate <- paste0(key[i], "_", k)
+		  if (!tolower(candidate) %in% used) break
+		}
+		n[[lower[i]]] <- k
+		used <- c(used, tolower(candidate))
+		key[i] <- candidate
+	  }
+
+	  key
+	}
+
+# Append one result row to the summary CSV
+# - An existing summary with different columns is renamed (kept as a backup)
+	append_summary <- function(res, summary_file) {
+	  if (file.exists(summary_file)) {
+		header <- names(read.csv(summary_file, nrows = 1, check.names = FALSE))
+		if (!identical(header, names(res))) {
+		  file.rename(
+			summary_file,
+			sub("\\.csv$", format(Sys.time(), "_%Y%m%d_%H%M%S_old.csv"), summary_file)
+		  )
+		}
+	  }
+
+	  exists_now <- file.exists(summary_file)
+
+	  write.table(
+		res,
+		file = summary_file,
+		sep = ",",
+		row.names = FALSE,
+		col.names = !exists_now,
+		append = exists_now,
+		qmethod = "double"
+	  )
+	}
+
 # -------------------------------------------------------
 # Fetch SILO station catalogue
 # Calls SILO API to retrieve nearby stations relative to INIT_STATION
@@ -374,7 +483,7 @@ ui <- fluidPage(
 	tags$label(
 	  "Site name (id)",
 		tags$i(class = "fa fa-info-circle tooltip-icon",
-		title = "Unique name for your site (e.g. Farm1). This is stored internally as 'id' and is used for file naming, outputs and linking sites"
+		title = "Name for your site (e.g. Farm1). This is stored internally as 'id' and is used for file naming, outputs and linking sites"
 	  )
 	),
       textInput("id", NULL, "Gatton Campus"),
@@ -416,7 +525,7 @@ ui <- fluidPage(
 	  tags$label(
 		"File input (.csv or .zip)",
 		tags$i(class = "fa fa-info-circle tooltip-icon", 
-		title = "CSV must contain id or name for sites and lat/lon columns. ZIP must contain full shapefile (.shp, .shx, .dbf)")
+		title = "CSV needs lat/latitude and lon/longitude columns; site names are read from id, site_name, site or name. ZIP must contain full shapefile (.shp, .shx, .dbf)")
 	  ),
 	  fileInput("file", NULL, accept=c(".csv", ".zip")),
 
@@ -680,9 +789,10 @@ ui <- fluidPage(
 		  tags$summary("📥 Input Requirements"),
 		  tags$ul(
 			tags$li("Latitude/Longitude must be decimal degrees"),
-			tags$li("CSV must contain 'lat' and 'lon' columns. An 'id' or 'name' column can be provided to define site names. If 'id' or 'name' is not provided, it will be auto-generated (e.g. site_1, site_2)"),
+			tags$li("CSV must contain latitude ('lat' or 'latitude') and longitude ('lon', 'longitude' or 'long') columns"),
 			tags$li("Shapefiles must include .shp, .shx, .dbf (zipped)"),
-			tags$li("If an id field is present, it is used as the site identifier. Otherwise, a name field (if present) will be used. If neither exists, site IDs are automatically generated. ")
+			tags$li("Site names are read from 'id', 'site_name', 'site' or 'name' (in that order, not case-sensitive). Sites without a name are auto-generated (e.g. site_1, site_2)"),
+			tags$li("Optional 'site_year', 'sowing_date' and 'harvest_date' columns are copied to the summary CSV")
 		  )
 		),
 
@@ -722,20 +832,22 @@ ui <- fluidPage(
 	output_directory/
 	├── standard/
 	│   ├── patch/
-	│   │   └── StationName.txt
+	│   │   └── SiteName_Year__StationName_StationID.txt
 	│   └── grid/
-	│       └── SiteName_site.txt
+	│       └── SiteName_Year_site.txt
 	│
 	└── apsim/
 		├── patch/
-		│   └── StationName.sim
+		│   └── SiteName_Year__StationName_StationID.sim
 		└── grid/
-			└── SiteName_site.sim
+			└── SiteName_Year_site.sim
 	"),
 
 		  tags$ul(
-			tags$li("Patch files are named using the nearest station name"),
+			tags$li("Patch files are named using the site name, then the nearest station name and number"),
 			tags$li("Grid files are named using the site name"),
+			tags$li("Year is added when a site_year column is provided"),
+			tags$li("Repeated names are numbered in input order (e.g. Tamworth_2014_1, Tamworth_2014_2)"),
 			tags$li("Both Patch and Grid files are saved when 'Both' is selected"),
 			tags$li("Existing folders are reused if they already exist")
 		  )
@@ -1314,15 +1426,52 @@ server <- function(input, output, session) {
 
 	observeEvent(input$file,{
 
-	  ext <- tools::file_ext(input$file$name)
-	  
+	  ext <- tolower(tools::file_ext(input$file$name))
+
 	# ---------------------------------------------------
 	# Case 1: CSV file (point data)
 	# ---------------------------------------------------
 	  if (ext == "csv") {
 
-		df <- read_csv(input$file$datapath, quote = "")
-		
+		df <- read_csv(input$file$datapath, show_col_types = FALSE)
+
+		# Locate coordinate columns (lat/latitude, lon/longitude/long)
+		lat_col <- find_col(df, LAT_ALIASES)
+		lon_col <- find_col(df, LON_ALIASES)
+
+		if (is.null(lat_col) || is.null(lon_col)) {
+		  showNotification(
+			"CSV needs latitude (lat or latitude) and longitude (lon, longitude or long) columns",
+			type = "error",
+			duration = 10
+		  )
+		  return(NULL)
+		}
+
+		lat <- suppressWarnings(as.numeric(df[[lat_col]]))
+		lon <- suppressWarnings(as.numeric(df[[lon_col]]))
+		df[[lat_col]] <- NULL
+		df[[lon_col]] <- NULL
+		df$lat <- lat
+		df$lon <- lon
+
+		# Read site names into 'id'
+		df <- standardise_sites(df)
+
+		# Drop rows without usable coordinates
+		valid <- !is.na(df$lat) & !is.na(df$lon)
+
+		if (any(!valid)) {
+		  showNotification(
+			paste(sum(!valid), "row(s) skipped: missing or non-numeric coordinates"),
+			type = "warning",
+			duration = 10
+		  )
+		  df <- df[valid, ]
+		}
+
+		if (nrow(df) == 0) return(NULL)
+
 		# Convert to spatial format
 		sfobj <- st_as_sf(df, coords = c("lon","lat"), crs = 4326, remove = FALSE)
 		
@@ -1336,10 +1485,9 @@ server <- function(input, output, session) {
 		sfobj$order <- Sys.time() + runif(nrow(sfobj), 0, 1)
 		
 		# Store and deduplicate
-		rv$pts_file <- dplyr::bind_rows(rv$pts_file, sfobj)
-
-		rv$pts_file <- rv$pts_file %>%
-		  dplyr::distinct(lon, lat, source, .keep_all = TRUE)
+		rv$pts_file <- drop_duplicate_sites(
+		  dplyr::bind_rows(rv$pts_file, sfobj)
+		)
 
 	# ---------------------------------------------------
 	# Case 2: ZIP file (expected shapefile)
@@ -1396,6 +1544,9 @@ server <- function(input, output, session) {
 		  sfobj <- st_transform(sfobj, 4326)
 		}
 
+		# Read site names into 'id'
+		sfobj <- standardise_sites(sfobj)
+
 		# Determine geometry type (points vs polygons)
 		geom_type <- unique(sf::st_geometry_type(sfobj))
 
@@ -1412,12 +1563,11 @@ server <- function(input, output, session) {
 		  sfobj$source <- "file"
 		  sfobj$order <- Sys.time() + runif(nrow(sfobj), 0, 1)
 
-		rv$pts_file <- dplyr::bind_rows(rv$pts_file, sfobj)
+		# Store and remove repeated sites
+		rv$pts_file <- drop_duplicate_sites(
+		  dplyr::bind_rows(rv$pts_file, sfobj)
+		)
 
-		# Store and deduplicat based on coordinates + source
-		rv$pts_file <- rv$pts_file %>%
-		  dplyr::distinct(lon, lat, source, .keep_all = TRUE)
-		
 		# ---------------------------------------------------
 		# POLYGON geometries
 		# ---------------------------------------------------
@@ -1672,6 +1822,11 @@ server <- function(input, output, session) {
 	# Prevents API calls, crashes, or invalid outputs
 	# ---------------------------------------------------
 
+	if (is.null(pts) || nrow(pts) == 0) {
+	  showNotification("Add a point or upload a file before clicking Run", type = "error")
+	  return(NULL)
+	}
+
 	# Output directory validation
 	outdir_val <- trimws(input$outdir)
 
@@ -1767,6 +1922,15 @@ server <- function(input, output, session) {
 		manifest$elapsed_sec <- NA_real_
 	  }
 
+	  # Older manifests have no coordinates, so their sites are downloaded again
+	  if (!"lat" %in% names(manifest)) {
+		manifest$lat <- NA_real_
+	  }
+
+	  if (!"lon" %in% names(manifest)) {
+		manifest$lon <- NA_real_
+	  }
+
 	}
 
 	} else {
@@ -1780,6 +1944,8 @@ server <- function(input, output, session) {
 		status = character(),
 		timestamp = character(),
 		elapsed_sec = numeric(),
+		lat = numeric(),
+		lon = numeric(),
 		stringsAsFactors = FALSE
 	  )
 
@@ -1800,7 +1966,9 @@ server <- function(input, output, session) {
 			manifest$end_date,
 			manifest$format,
 			manifest$datatype,
-			manifest$status
+			manifest$status,
+			manifest$lat,
+			manifest$lon
 		  )
 		),
 	  ]
@@ -1808,24 +1976,28 @@ server <- function(input, output, session) {
 	}
 
 	# Resume helper functions
-	site_completed <- function(site_id) {
+	# A site matches on its file key AND location, plus the current settings
+	site_completed <- function(site_id, site_lat, site_lon) {
 
 	  if (is.null(manifest) || nrow(manifest) == 0) {
 		return(FALSE)
 	  }
 
-	  any(
+	  # which() ignores NA comparisons (e.g. entries without coordinates)
+	  length(which(
 		manifest$site_id == site_id &
+		abs(manifest$lat - site_lat) < 1e-6 &
+		abs(manifest$lon - site_lon) < 1e-6 &
 		manifest$start_date == as.character(input$start) &
 		manifest$end_date == as.character(input$end) &
 		manifest$format == input$format &
 		manifest$datatype == input$datatype &
 		manifest$status == "completed"
-	  )
+	  )) > 0
 	}
 
 
-	mark_completed <- function(site_id) {
+	mark_completed <- function(site_id, site_lat, site_lon) {
 
 	  manifest <<- rbind(
 		manifest,
@@ -1850,6 +2022,8 @@ server <- function(input, output, session) {
 		    ),
 		    1
 		  ),
+		  lat = unname(site_lat),
+		  lon = unname(site_lon),
 		  stringsAsFactors = FALSE
 		)
 	  )
@@ -1901,51 +2075,32 @@ server <- function(input, output, session) {
 	# ---------------------------------------------------
 	pts <- sf::st_transform(pts, sf::st_crs(aus_states))
 
-	# Warn if both 'id' and 'name' columns exist
-	# App prioritises 'id' for naming out
-	if (!is.null(pts) && is.data.frame(pts)) {
-	  cols <- names(pts)
+	# ---------------------------------------------------
+	# Ensure every site has a valid ID
+	# - Site names are read at upload (see standardise_sites)
+	# - Sites without a name are auto-generated as site_X
+	# - Must run before the state join, which has its own name fields
+	# ---------------------------------------------------
+	missing_idx <- which(is.na(pts$id) | pts$id == "")
+	pts$id[missing_idx] <- paste0("site_", missing_idx)
 
-	  if ("id" %in% cols && "name" %in% cols) {
-		showNotification(
-		  "Both 'id' and 'name' fields detected — using 'id' for site naming and outputs",
-		  type = "message",
-		  duration = 5
-		)
-	  }
-	}
+	# Unique, file-safe key per site (used for file names and resume)
+	pts$file_key <- make_file_keys(pts$id, pts[["site_year"]])
 
 	# Spatial join (assign state to each point)
 	# Adds state name and abbreviation from polygon layer
+	pts$state_name <- NULL
+	pts$state_abbr <- NULL
+
 	pts_with_state <- sf::st_join(
 	  pts,
-	  aus_states[, c("name", "abbr")],
+	  dplyr::transmute(aus_states, state_name = name, state_abbr = abbr),
 	  left = TRUE
 	)
 
-	# ---------------------------------------------------
-	# Ensure every site has a valid ID
-	# - Uses id if present
-	# - Falls back to 'name'
-	# - Otherwise auto-generates site_X
-	# ---------------------------------------------------
-	if (!"id" %in% names(pts_with_state)) {
-	  pts_with_state$id <- NA
-	}
+	# A point on a state border can match twice: keep one row per site
+	pts_with_state <- pts_with_state[!duplicated(pts_with_state$file_key), ]
 
-	if ("name" %in% names(pts_with_state)) {
-	  pts_with_state$id[is.na(pts_with_state$id)] <- pts_with_state$name[is.na(pts_with_state$id)]
-	}
-
-	# Fill any remaining missing ids
-	missing_idx <- which(is.na(pts_with_state$id) | pts_with_state$id == "")
-	pts_with_state$id[missing_idx] <- paste0("site_", missing_idx)
-	
-
-	# Store state fields with clearer names
-	pts_with_state$state_name <- pts_with_state$name
-	pts_with_state$state_abbr <- pts_with_state$abbr
-	
 	# Helper: safely extract values (handles NULL/list edge cases)
 	safe_val <- function(x) {
 	  if (is.null(x) || length(x) == 0) return(NA_character_)
@@ -2050,7 +2205,7 @@ server <- function(input, output, session) {
 	  )
 	}
 
-	if (input$datatype %in% c("grid", "both")) {
+	if (input$datatype %in% c("drill", "both")) {
 	  drill_url_str <- paste0(
 		DRILL_URL,
 		"?format=", input$format,
@@ -2063,145 +2218,138 @@ server <- function(input, output, session) {
 	}
 
 	# ---------------------------------------------------
-	# PATCH request (station data)
+	# Download one SILO file and write it to disk
+	# - Returns the file text, or NULL if the request or write failed
 	# ---------------------------------------------------
-	if (input$datatype %in% c("patch", "both")) {
+	fetch_file <- function(url, query, file_path, label) {
 
-	r1 <- RETRY(
-	  "GET",
-	  PATCH_URL,
-	  query = list(
-		format=input$format,
-		station=nearest$StationID,
-		start=format(input$start,"%Y%m%d"),
-		finish=format(input$end,"%Y%m%d"),
-		username=input$email
-	  ),
-	  timeout(30),
-	  times = 3,          
-	  pause_base = 1      
-	)
-
-	patch_file_path <- file.path(patch_dir, paste0(station_name, "_", station_id, file_ext))
-
-	patch_txt <- try(content(r1, "text"), silent = TRUE)
-
-	# Handle failed or empty response
-	if (inherits(patch_txt, "try-error") || is.null(patch_txt) || nchar(patch_txt) == 0) {
-
-	  cat(
-		paste(Sys.time(), "PATCH FAILED:", station_name, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
-		append = TRUE
-	  )
-
-	} else {
-	
-	# Write output file
-	  tryCatch({
-		writeLines(patch_txt, patch_file_path)
-	  }, error = function(e) {
+	  log_error <- function(msg) {
 		cat(
-		  paste(Sys.time(), "WRITE FAILED:", patch_file_path, "\n"),
+		  paste(Sys.time(), msg, "\n"),
 		  file = file.path(input$outdir, "error_log.txt"),
 		  append = TRUE
 		)
+	  }
+
+	  r <- tryCatch(
+		RETRY(
+		  "GET",
+		  url,
+		  query = query,
+		  timeout(30),
+		  times = 3,
+		  pause_base = 1
+		),
+		error = function(e) NULL
+	  )
+
+	  txt <- if (is.null(r) || http_error(r)) NULL else
+		tryCatch(content(r, "text"), error = function(e) NULL)
+
+	  # Handle failed or empty response
+	  if (is.null(txt) || is.na(txt) || !nzchar(txt)) {
+		log_error(paste(
+		  label, "FAILED:", site_id,
+		  if (!is.null(r)) paste("| HTTP status", status_code(r))
+		))
+		return(NULL)
+	  }
+
+	  # Write output file
+	  written <- tryCatch({
+		writeLines(txt, file_path)
+		TRUE
+	  }, error = function(e) {
+		log_error(paste("WRITE FAILED:", file_path))
+		FALSE
 	  })
 
-	 }
+	  if (!written) return(NULL)
+
+	  txt
+	}
+
+	# File paths stay NA unless the file is actually written
+	patch_file <- NA_character_
+	drill_file <- NA_character_
+	site_elev_m <- NA_real_
+
+	# ---------------------------------------------------
+	# PATCH request (station data)
+	# - File name: SiteKey__StationName_StationID
+	# ---------------------------------------------------
+	if (input$datatype %in% c("patch", "both")) {
+
+	  patch_file_path <- file.path(
+		patch_dir,
+		paste0(site$file_key, "__", station_name, "_", station_id, file_ext)
+	  )
+
+	  patch_txt <- fetch_file(
+		PATCH_URL,
+		list(
+		  format = input$format,
+		  station = nearest$StationID,
+		  start = format(input$start, "%Y%m%d"),
+		  finish = format(input$end, "%Y%m%d"),
+		  username = input$email
+		),
+		patch_file_path,
+		"PATCH"
+	  )
+
+	  if (!is.null(patch_txt)) patch_file <- patch_file_path
 	}
 
 	# ---------------------------------------------------
 	# Grid Point request (formerly data drill data)
+	# - File name: SiteKey_site
 	# ---------------------------------------------------
 	  #if (rv$stop) return(NULL)
 
-	  if (input$datatype %in% c("grid", "both")) {
+	if (input$datatype %in% c("drill", "both")) {
 
-	r2 <- RETRY(
-	  "GET",
-	  DRILL_URL,
-	  query = list(
-		format=input$format,
-		lat = round(site_lat, 4),
-		lon = round(site_lon, 4),
-		start=format(input$start,"%Y%m%d"),
-		finish=format(input$end,"%Y%m%d"),
-		username=input$email
-	  ),
-	  timeout(30),
-	  times = 3,
-	  pause_base = 1
-	)
+	  drill_file_path <- file.path(drill_dir, paste0(site$file_key, "_site", file_ext))
 
-	drill_file_path <- file.path(drill_dir, paste0(site_id, "_site", file_ext))
+	  drill_txt <- fetch_file(
+		DRILL_URL,
+		list(
+		  format = input$format,
+		  lat = round(site_lat, 4),
+		  lon = round(site_lon, 4),
+		  start = format(input$start, "%Y%m%d"),
+		  finish = format(input$end, "%Y%m%d"),
+		  username = input$email
+		),
+		drill_file_path,
+		"DRILL"
+	  )
 
-	drill_txt <- try(content(r2, "text"), silent = TRUE)
+	  if (!is.null(drill_txt)) {
 
-	# Extract site elevation from drill_txt (grid data)
-	site_elev_m <- NA_real_
-	
-	if (!inherits(drill_txt, "try-error") && !is.null(drill_txt)) {
-	  
-	  lines <- strsplit(drill_txt, "\n")[[1]]
+		drill_file <- drill_file_path
 
-	  # Look for elevation line (robust regex)
-	  elev_line <- grep("elevation|Elevation", lines, value = TRUE)
+		# Extract site elevation from drill_txt (grid data)
+		lines <- strsplit(drill_txt, "\n")[[1]]
 
-	  if (length(elev_line) > 0) {
+		# Look for elevation line (robust regex)
+		elev_line <- grep("elevation|Elevation", lines, value = TRUE)
 
-		# Extract numeric value
-		elev_val <- regmatches(
-		  elev_line[1],
-		  regexpr("[0-9]+\\.?[0-9]*", elev_line[1])
-		)
+		if (length(elev_line) > 0) {
 
-		site_elev_m <- suppressWarnings(as.numeric(elev_val))
+		  # Extract numeric value
+		  elev_val <- regmatches(
+			elev_line[1],
+			regexpr("[0-9]+\\.?[0-9]*", elev_line[1])
+		  )
+
+		  site_elev_m <- suppressWarnings(as.numeric(elev_val))[1]
+		}
 	  }
 	}
 
-	# Handle failed response
-	if (inherits(drill_txt, "try-error") || is.null(drill_txt) || nchar(drill_txt) == 0) {
-
-	  cat(
-		paste(Sys.time(), "DRILL FAILED:", site_id, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
-		append = TRUE
-	  )
-
-	} else {
-
-	  tryCatch({
-		writeLines(drill_txt, drill_file_path)
-	  }, error = function(e) {
-		cat(
-		  paste(Sys.time(), "WRITE FAILED:", drill_file_path, "\n"),
-		  file = file.path(input$outdir, "error_log.txt"),
-		  append = TRUE
-		)
-	  })
-
-	 }
-    }
-	  
 	# Define format
 	format_out <- input$format
-
-	# ---------------------------------------------------
-	# Store output file paths for summary table
-	# ---------------------------------------------------
-	patch_file <- NA
-	drill_file <- NA
-
-	# If PATCH was run
-	if (input$datatype %in% c("patch", "both")) {
-	  patch_file <- file.path(patch_dir, paste0(station_name, "_", station_id, file_ext))
-	}
-
-	# If grid was run
-	if (input$datatype %in% c("grid", "both")) {
-	  drill_file <- file.path(drill_dir, paste0(site_id, "_site", file_ext))
-	}
 
 	# ---------------------------------------------------
 	# Build output record (one row per site)
@@ -2212,8 +2360,13 @@ server <- function(input, output, session) {
 	
 	  # Site information
 	  id = site_id,
-	  lat = site_lat,
-	  lon = site_lon,
+	  site_name = site_id,
+	  file_key = site$file_key,
+	  site_year = safe_val(site[["site_year"]]),
+	  sowing_date = safe_val(site[["sowing_date"]]),
+	  harvest_date = safe_val(site[["harvest_date"]]),
+	  lat = unname(site_lat),
+	  lon = unname(site_lon),
 	  site_elev_m = site_elev_m,
 
 	  site_state = safe_val(site$state_abbr),
@@ -2251,6 +2404,8 @@ server <- function(input, output, session) {
 	# - Calls process_site() for each site
 	# ---------------------------------------------------
 	n <- nrow(pts_with_state)
+	n_skipped <- 0
+	n_failed <- 0
 
 	withProgress(message = "Processing", value = 0, {
 
@@ -2292,15 +2447,16 @@ server <- function(input, output, session) {
 
 	# Resume completed downloads unless user forces reprocessing
 	if (!isTRUE(input$ignore_manifest) &&
-		site_completed(site_id)) {
+		site_completed(site$file_key, site_lat, site_lon)) {
 
 	  message(
 		paste(
 		  "Skipping completed site:",
-		  site_id
+		  site$file_key
 		)
 	  )
 
+	  n_skipped <- n_skipped + 1
 	  next
 	}
 
@@ -2396,7 +2552,10 @@ server <- function(input, output, session) {
 
 	# Define expected output columns
 	expected_cols <- c(
-	  "id","lat","lon", "site_elev_m",
+	  "id","site_name","file_key",
+	  "site_year","sowing_date","harvest_date",
+	  "lat","lon", "site_elev_m",
+	  "site_state","site_state_name",
 	  "station","station_id","station_state","station_elev_m",
 	  "station_lat_dd","station_lon_dd",
 	  "dist_km","format",
@@ -2413,44 +2572,58 @@ server <- function(input, output, session) {
 	  # Reorder columns consistently
 	  res <- res[, expected_cols, drop = FALSE]
 	  
-	  # Create live summary file for resuming downloads
-	tryCatch(
+	  # A site is complete only when every requested file was written
+	  complete <-
+		(input$datatype == "drill" || !is.na(res$patch_file_path)) &&
+		(input$datatype == "patch" || !is.na(res$drill_file_path))
 
-	  mark_completed(site_id),
+	  # Record completed sites in the manifest for resuming downloads
+	  if (complete) {
 
-	  error = function(e) {
+		tryCatch(
 
-		cat(
-		  paste(
-			Sys.time(),
-			"MANIFEST ERROR:",
-			e$message,
-			"\n"
-		  ),
-		  file = file.path(
-			input$outdir,
-			"error_log.txt"
-		  ),
-		  append = TRUE
+		  mark_completed(site$file_key, site_lat, site_lon),
+
+		  error = function(e) {
+
+			cat(
+			  paste(
+				Sys.time(),
+				"MANIFEST ERROR:",
+				e$message,
+				"\n"
+			  ),
+			  file = file.path(
+				input$outdir,
+				"error_log.txt"
+			  ),
+			  append = TRUE
+			)
+
+		  }
 		)
 
+	  } else {
+		n_failed <- n_failed + 1
 	  }
-	)
 
+	  # Create live summary file
 	  summary_file <- file.path(
 	    input$outdir,
 	    "silo_station_summary.csv"
 	  )
 
-	  write.table(
-	    res,
-	    file = summary_file,
-	    sep = ",",
-	    row.names = FALSE,
-	    col.names = !file.exists(summary_file),
-	    append = file.exists(summary_file)
+	  tryCatch(
+		append_summary(res, summary_file),
+		error = function(e) {
+		  cat(
+			paste(Sys.time(), "SUMMARY WRITE ERROR:", e$message, "\n"),
+			file = file.path(input$outdir, "error_log.txt"),
+			append = TRUE
+		  )
+		}
 	  )
-	  
+
 	  # Store  in results list
 	  res_list[[i]] <- res
 	}
@@ -2465,8 +2638,24 @@ server <- function(input, output, session) {
 	
 	# If no valid results → stop
 	if (length(res_list) == 0) {
-	  showNotification("No valid results returned", type = "error")
+	  if (n > 0 && n_skipped == n) {
+		showNotification(
+		  "All sites were already completed. Tick 'Force reprocess existing sites' to download them again",
+		  type = "warning",
+		  duration = 10
+		)
+	  } else {
+		showNotification("No valid results returned", type = "error")
+	  }
 	  return(NULL)
+	}
+
+	if (n_failed > 0) {
+	  showNotification(
+		paste(n_failed, "site(s) had failed downloads - see error_log.txt. Run again to retry them"),
+		type = "warning",
+		duration = 10
+	  )
 	}
 		
 	# Combine all rows into single data frame
@@ -2615,7 +2804,7 @@ server <- function(input, output, session) {
 	  m <- m %>%
 		addCircleMarkers(
 		  data = rv$result,
-		  layerId = ~id,
+		  layerId = ~paste0("site:", file_key),
 		  lng = ~lon,
 		  lat = ~lat,
 		  color = ~if (isTRUE(input$cb_mode)) "#E69F00" else "blue",
@@ -2787,7 +2976,7 @@ server <- function(input, output, session) {
 	  req(click$id)
 
 	  # Case 1: Site clicked - zoom to site + its station
-	  selected_site <- rv$result[rv$result$id == click$id, ]
+	  selected_site <- rv$result[paste0("site:", rv$result$file_key) == click$id, ]
 
 	  if (nrow(selected_site) > 0) {
 

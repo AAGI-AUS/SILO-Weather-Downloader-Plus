@@ -45,6 +45,26 @@ The application combines climate data retrieval, GIS visualisation, QA assessmen
 ![Input Methods](figures/input_methods.png)<br>
 *Figure 2: Manual entry and file upload workflow.*
 
+#### Input columns
+
+Column names are not case-sensitive.
+
+| Content | Accepted column names | Required |
+|---------|-----------------------|----------|
+| Latitude (decimal degrees) | `lat`, `latitude` | Yes |
+| Longitude (decimal degrees) | `lon`, `longitude`, `long` | Yes |
+| Site name | `id`, `site_name`, `site`, `name` (in that order) | No, auto-generated as `site_1`, `site_2` ... |
+| Trial details, copied to the summary CSV | `site_year`, `sowing_date`, `harvest_date` | No |
+
+The latitude and longitude names apply to CSV files. Zipped shapefiles take coordinates from their geometry.
+
+Example:
+
+```text
+site_name,site_year,latitude,longitude,sowing_date,harvest_date
+Narrabri,2013,-30.20858,149.58883,2013-05-17,2013-10-24
+```
+
 ---
 
 ### Interactive Mapping
@@ -126,6 +146,8 @@ If processing is interrupted:
 3. Run the download again.
 4. Previously completed sites are skipped.
 
+A site is recorded as completed only when all requested files were saved. Sites are matched on file name key, coordinates, dates, format and data source. Manifests created by earlier versions do not store coordinates, so those sites are downloaded again.
+
 ---
 
 ## Supported Outputs
@@ -133,12 +155,18 @@ If processing is interrupted:
 ### Weather Files
 
 ```text
-Grid point (site) Standard Format: SITE_name_site.txt
-Patched point (station) Standard Format: STATION_NAME_number.txt
+Grid point (site) Standard Format: SiteName_Year_site.txt
+Patched point (station) Standard Format: SiteName_Year__StationName_number.txt
 
-Grid point (site) APSIM Format: SITE_name_site.sim
-Patched point (station) APSIM Format: STATION_NAME_number.sim
+Grid point (site) APSIM Format: SiteName_Year_site.sim
+Patched point (station) APSIM Format: SiteName_Year__StationName_number.sim
 ```
+
+File naming rules:
+- Spaces become underscores and other special characters are removed (`Spring Ridge` becomes `Spring_Ridge`).
+- The year is included when a `site_year` column is provided.
+- Repeated names are numbered in input order (`Tamworth_2014_1`, `Tamworth_2014_2`). Reordering or adding rows can change these numbers.
+- The summary CSV keeps the original site name (`site_name`) and the file name key (`file_key`).
 
 ### Summary Outputs
 - Summary CSV
@@ -169,17 +197,17 @@ output_directory/
 
 ├── standard/
 │   ├── patch/
-│   │   └── StationName_StationID.txt
+│   │   └── SiteName_Year__StationName_StationID.txt
 │   │
 │   └── grid/
-│       └── SiteName_site.txt
+│       └── SiteName_Year_site.txt
 │
 ├── apsim/
 │   ├── patch/
-│   │   └── StationName_StationID.sim
+│   │   └── SiteName_Year__StationName_StationID.sim
 │   │
 │   └── grid/
-│       └── SiteName_site.sim
+│       └── SiteName_Year_site.sim
 │
 ├── silo_station_summary.csv
 ├── silo_download_manifest.csv

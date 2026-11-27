@@ -70,6 +70,54 @@ library(later)
 	  x
 	}
 
+# Tidy a typed or pasted folder or file path
+# - Accepts Windows (\ or \\) and forward-slash (R, Linux) styles, with or without quotes
+# - Returns single forward slashes, which R reads on every system
+# - Keeps the leading // of a network path; missing values stay NA
+	clean_path <- function(x) {
+	  x <- trimws(as.character(x))
+	  x <- trimws(sub("^([\"'])(.*)\\1$", "\\2", x))
+	  x <- gsub("\\", "/", x, fixed = TRUE)
+	  x <- gsub("\\", "/", path.expand(x), fixed = TRUE)
+	  network <- grepl("^//", x)
+	  x <- gsub("/{2,}", "/", x)
+	  x[network] <- paste0("/", x[network])
+	  sub("([^/:])/$", "\\1", x)
+	}
+
+# The same path in the style of this computer (\ on Windows, / elsewhere)
+	native_path <- function(x) {
+	  x <- clean_path(x)
+	  if (.Platform$OS.type == "windows") gsub("/", "\\", x, fixed = TRUE) else x
+	}
+
+# Where the folder window opens: the folder in the box, its nearest existing parent, or Home
+	start_folder <- function(x) {
+	  x <- clean_path(x)
+	  while (!is.na(x) && nzchar(x) && !dir.exists(x) && dirname(x) != x) {
+		x <- dirname(x)
+	  }
+	  if (!is.na(x) && x != "." && dir.exists(x)) x else clean_path("~")
+	}
+
+# Open the system "Select folder" window; returns the folder, or NULL if cancelled
+# - A hidden always-on-top parent keeps the window in front of the browser
+	choose_folder <- function(start) {
+	  owner <- tcltk::tktoplevel()
+	  on.exit(tcltk::tkdestroy(owner))
+	  tcltk::tkwm.withdraw(owner)
+	  tcltk::tcl("wm", "attributes", owner, "-topmost", 1)
+
+	  chosen <- tcltk::tclvalue(tcltk::tkchooseDirectory(
+		parent = owner,
+		initialdir = start,
+		mustexist = TRUE,
+		title = "Select the output directory"
+	  ))
+
+	  if (nzchar(chosen)) chosen else NULL
+	}
+
 # Accepted input column names (matched case-insensitively, in priority order)
 	ID_ALIASES  <- c("id", "site_name", "site", "name")
 	LAT_ALIASES <- c("lat", "latitude")
@@ -153,30 +201,120 @@ library(later)
 	  key
 	}
 
-# Append one result row to the summary CSV
+# Summary CSV columns stored as numbers (all others are text)
+	SUMMARY_NUMERIC <- c(
+	  "lat", "lon", "site_elev_m", "station_elev_m",
+	  "station_lat_dd", "station_lon_dd", "dist_km"
+	)
+
+# Data source listed in a summary row, based on the files it points to
+	listed_datatype <- function(row) {
+	  has_patch <- !is.na(row$patch_file_path)
+	  has_drill <- !is.na(row$drill_file_path)
+
+	  if (has_patch && has_drill) return("both")
+	  if (has_patch) return("patch")
+	  if (has_drill) return("drill")
+	  NA_character_
+	}
+
+# Add or update one site row in the summary CSV (one row per site)
+# - A row matches on site key, location, format and date range
+# - On a match, files and URLs from earlier runs are kept where this run has none
 # - An existing summary with different columns is renamed (kept as a backup)
-	append_summary <- function(res, summary_file) {
-	  if (file.exists(summary_file)) {
+# - Returns the saved row; raises an error if the file cannot be written
+	update_summary <- function(res, summary_file) {
+
+	  # Use consistent column types
+	  for (col in names(res)) {
+		res[[col]] <- if (col %in% SUMMARY_NUMERIC) as.numeric(res[[col]]) else
+		  as.character(res[[col]])
+	  }
+
+	  summary_tbl <- NULL
+
+	  if (file.exists(summary_file) && file.size(summary_file) > 0) {
+
 		header <- names(read.csv(summary_file, nrows = 1, check.names = FALSE))
-		if (!identical(header, names(res))) {
-		  file.rename(
+
+		if (identical(header, names(res))) {
+
+		  summary_tbl <- read.csv(
+			summary_file,
+			colClasses = "character",
+			check.names = FALSE
+		  )
+
+		  for (col in SUMMARY_NUMERIC) {
+			summary_tbl[[col]] <- suppressWarnings(as.numeric(summary_tbl[[col]]))
+		  }
+
+		  # Rows saved by earlier versions may hold mixed or doubled slashes
+		  for (col in c("patch_file_path", "drill_file_path")) {
+		    summary_tbl[[col]] <- native_path(summary_tbl[[col]])
+		  }
+
+		} else {
+
+		  renamed <- file.rename(
 			summary_file,
 			sub("\\.csv$", format(Sys.time(), "_%Y%m%d_%H%M%S_old.csv"), summary_file)
 		  )
+
+		  if (!renamed) stop("Could not back up the existing summary file")
 		}
 	  }
 
-	  exists_now <- file.exists(summary_file)
-
-	  write.table(
-		res,
-		file = summary_file,
-		sep = ",",
-		row.names = FALSE,
-		col.names = !exists_now,
-		append = exists_now,
-		qmethod = "double"
+	  # which() ignores NA comparisons
+	  hits <- if (is.null(summary_tbl)) integer(0) else which(
+		summary_tbl$file_key == res$file_key &
+		abs(summary_tbl$lat - res$lat) < 1e-6 &
+		abs(summary_tbl$lon - res$lon) < 1e-6 &
+		summary_tbl$format == res$format &
+		summary_tbl$start_date == res$start_date &
+		summary_tbl$end_date == res$end_date
 	  )
+
+	  if (length(hits) > 0) {
+
+		previous <- summary_tbl[hits[1], ]
+
+		for (type in c("patch", "drill")) {
+		  path_col <- paste0(type, "_file_path")
+		  url_col <- paste0(type, "_url")
+
+		  # Keep an earlier file (if it still exists) and the URL that produced it
+		  if (is.na(res[[path_col]]) && !is.na(previous[[path_col]]) &&
+			  file.exists(previous[[path_col]])) {
+			res[[path_col]] <- previous[[path_col]]
+			res[[url_col]] <- previous[[url_col]]
+		  }
+
+		  if (is.na(res[[url_col]])) res[[url_col]] <- previous[[url_col]]
+		}
+
+		if (is.na(res$site_elev_m)) res$site_elev_m <- previous$site_elev_m
+	  }
+
+	  res$datatype <- listed_datatype(res)
+
+	  if (length(hits) > 0) {
+		summary_tbl[hits[1], ] <- res
+		if (length(hits) > 1) summary_tbl <- summary_tbl[-hits[-1], ]
+	  } else {
+		summary_tbl <- rbind(summary_tbl, res)
+	  }
+
+	  # Write to a temporary file first, then replace the summary
+	  tmp_file <- paste0(summary_file, ".tmp")
+	  on.exit(unlink(tmp_file))
+	  write.csv(summary_tbl, tmp_file, row.names = FALSE)
+
+	  if (!suppressWarnings(file.copy(tmp_file, summary_file, overwrite = TRUE))) {
+		stop("Could not write ", summary_file)
+	  }
+
+	  res
 	}
 
 # -------------------------------------------------------
@@ -231,6 +369,61 @@ library(later)
 # -------------------------------------------------------
 # Defines the full user interface layout for the Shiny app
 # -------------------------------------------------------
+
+# -----------------------------------------------------
+# JavaScript for the map's "Layer Guide" (right side)
+# - Adds headings and turns the Leaflet layer control into a collapsible panel
+# - Attached with htmlwidgets::onRender, so it runs once the map has been drawn
+# - Headings sit beside the layer lists, which Leaflet empties when it redraws
+# -----------------------------------------------------
+LAYER_GUIDE_JS <- "
+function(el, x) {
+
+  var ctrl = el.querySelector('.leaflet-control-layers');
+
+  // prevent duplicate injection
+  if (!ctrl || ctrl.classList.contains('layer-guide-ready')) return;
+  ctrl.classList.add('layer-guide-ready');
+
+  var list = ctrl.querySelector('.leaflet-control-layers-list');
+
+  function addHeading(selector, text, margin) {
+	var target = list.querySelector(selector);
+	if (!target) return;
+
+	var heading = document.createElement('div');
+	heading.className = 'layer-guide-subheading';
+	heading.innerHTML = '<b>' + text + '</b>';
+	heading.style.margin = margin;
+	heading.style.color = '#2c7fb8';
+
+	list.insertBefore(heading, target);
+  }
+
+  // Headings for the base map and overlay layers
+  addHeading('.leaflet-control-layers-base', '🗺️ Base Maps', '4px 0 2px 0');
+  addHeading('.leaflet-control-layers-overlays', '📦 I/O Layers', '6px 0 2px 0');
+
+  // Wrap control in collapsible panel
+  var body = document.createElement('div');
+  body.className = 'layer-guide-body';
+  body.appendChild(list);
+
+  var header = document.createElement('div');
+  header.className = 'layer-guide-header';
+  header.innerHTML = '🗂️ Layer Guide <span class=\"arrow\">▼</span>';
+
+  header.onclick = function() {
+	$(body).slideToggle(150);
+	var arrow = header.querySelector('.arrow');
+	arrow.textContent = (arrow.textContent === '▼') ? '▲' : '▼';
+  };
+
+  ctrl.innerHTML = '';
+  ctrl.appendChild(header);
+  ctrl.appendChild(body);
+}
+"
 
 ui <- fluidPage(
 
@@ -388,76 +581,6 @@ ui <- fluidPage(
 		  margin: 2px 0 !important;
 		}
 
-	  ")),
-	  
-
-    # -----------------------------------------------------
-    # JavaScript injection
-    # Enhances Leaflet layer control with:
-    # - custom headings
-    # - collapsible panel behaviour
-    # -----------------------------------------------------
-	  tags$script(HTML("
-		$(document).on('shiny:connected', function() {
-
-		  setTimeout(function() {
-
-			var ctrl = document.querySelector('.leaflet-control-layers');
-			if (!ctrl) return;
-
-			// prevent duplicate injection
-			if (ctrl.classList.contains('layer-guide-ready')) return;
-			ctrl.classList.add('layer-guide-ready');
-
-			var form = ctrl.querySelector('form');
-
-			var baseList = form.querySelector('.leaflet-control-layers-base');
-			var overlayList = form.querySelector('.leaflet-control-layers-overlays');
-
-			// Add heading for base map layers
-			if (baseList && !baseList.classList.contains('has-header')) {
-			  var baseHeader = document.createElement('div');
-			  baseHeader.innerHTML = '<b>🗺️ Base Maps</b>';
-			  baseHeader.style.margin = '4px 0 2px 0';
-			  baseHeader.style.color = '#2c7fb8';
-
-			  baseList.insertBefore(baseHeader, baseList.firstChild);
-			  baseList.classList.add('has-header');
-			}
-			
-			// Add heading for overlay layers
-			if (overlayList && !overlayList.classList.contains('has-header')) {
-			  var overlayHeader = document.createElement('div');
-			  overlayHeader.innerHTML = '<b>📦 I/O Layers</b>';
-			  overlayHeader.style.margin = '6px 0 2px 0';
-			  overlayHeader.style.color = '#2c7fb8';
-
-			  overlayList.insertBefore(overlayHeader, overlayList.firstChild);
-			  overlayList.classList.add('has-header');
-			}
-
-			// Wrap control in collapsible panel
-			var body = document.createElement('div');
-			body.className = 'layer-guide-body';
-			body.appendChild(form);
-
-			var header = document.createElement('div');
-			header.className = 'layer-guide-header';
-			header.innerHTML = '🗂️ Layer Guide <span class=\"arrow\">▼</span>';
-
-			header.onclick = function() {
-			  $(body).slideToggle(150);
-			  var arrow = header.querySelector('.arrow');
-			  arrow.textContent = (arrow.textContent === '▼') ? '▲' : '▼';
-			};
-
-			ctrl.innerHTML = '';
-			ctrl.appendChild(header);
-			ctrl.appendChild(body);
-
-		  }, 600);
-
-		});
 	  "))
 
 	),
@@ -532,7 +655,26 @@ ui <- fluidPage(
       hr(),
 	  
 	  # Output directory
-      textInput("outdir","Output directory", getwd()),
+	  # Browse button joined to the left of the path box (same style as File input)
+      tags$label(
+        "Output directory",
+        `for` = "outdir",
+        tags$i(class = "fa fa-info-circle tooltip-icon",
+        title = "Type or paste a folder path (Windows or forward slashes, quotes accepted), or click Browse"
+        )
+      ),
+      div(
+        class = "input-group",
+        div(
+          class = "input-group-btn",
+          actionButton("outdir_browse", "Browse...")
+        ),
+        # The editable text box itself, without textInput's own form group
+        htmltools::tagQuery(textInput("outdir", NULL, native_path(getwd())))$
+          find("input")$
+          selectedTags()[[1]]
+      ),
+      br(),
 	  
 	  # Output format selection
       selectInput(
@@ -769,6 +911,7 @@ ui <- fluidPage(
 		  tags$summary("📋 Quick Instructions"),
 		  tags$ol(
 			tags$li("Add points manually OR upload a CSV or zipped shapefile"),
+			tags$li("Choose the output directory: type or paste the folder path, or click Browse"),
 			tags$li("Select output format and data source (Patched point, Grid point or Both)"),
 			tags$li("Choose date range"),
 			tags$li("Enter your email (allows access to API download)"),
@@ -808,6 +951,10 @@ ui <- fluidPage(
 			  tags$li("APSIM = (.sim) Note: SILO does not include an elevation")
 			),
 			tags$li("Summary CSV including site (id), station, distance, file paths and request URLs"),
+			tags$ul(
+			  tags$li("One row per site, format and date range. Later runs update the row, so patch and grid files from separate runs are listed together"),
+			  tags$li("Close the file (e.g. in Excel) before clicking Run")
+			),
 			tags$li("GeoPackage (.gpkg) including:"),
 
 			tags$ul(
@@ -1216,7 +1363,10 @@ server <- function(input, output, session) {
 	) %>%
 
 	  # Set default view extent (Australia)
-	  fitBounds(112, -44, 154, -10)
+	  fitBounds(112, -44, 154, -10) %>%
+
+	  # Collapsible Layer Guide
+	  htmlwidgets::onRender(LAYER_GUIDE_JS)
 	})
 
 	# ---------------------------------------------------
@@ -1761,6 +1911,42 @@ server <- function(input, output, session) {
 	})
 
 	# ---------------------------------------------------
+	# Browse button: choose the output directory
+	# - Opens the system "Select folder" window on this computer
+	# - The chosen folder is written into the Output directory box
+	# ---------------------------------------------------
+	browse_closed <- 0
+
+	observeEvent(input$outdir_browse, {
+
+	  # Ignore clicks made while the window was open (they arrive after it closes)
+	  if (as.numeric(Sys.time()) - browse_closed < 1) return(NULL)
+
+	  # The window opens on the computer running R, so the browser must be on it too
+	  host <- session$clientData$url_hostname
+	  on_this_computer <- is.null(host) ||
+		host %in% c("localhost", "127.0.0.1", "::1", "[::1]")
+
+	  chosen <- tryCatch({
+		if (!on_this_computer) stop("The app is running on another computer")
+		choose_folder(start_folder(input$outdir))
+	  }, error = function(e) {
+		showNotification(
+		  "The folder window could not be opened. Paste the folder path into the box instead",
+		  type = "warning",
+		  duration = 8
+		)
+		NULL
+	  })
+
+	  browse_closed <<- as.numeric(Sys.time())
+
+	  if (!is.null(chosen)) {
+		updateTextInput(session, "outdir", value = native_path(chosen))
+	  }
+	})
+
+	# ---------------------------------------------------
 	# Open output folder button
 	# - Opens directory in OS file explorer
 	# - Works across Windows, Mac, Linux
@@ -1769,7 +1955,7 @@ server <- function(input, output, session) {
 
 	  req(input$outdir)
 
-	  path <- normalizePath(input$outdir)
+	  path <- clean_path(input$outdir)
 
 	  # Validate directory exists
 	  if (!dir.exists(path)) {
@@ -1777,13 +1963,15 @@ server <- function(input, output, session) {
 		return(NULL)
 	  }
 
+	  path <- native_path(path)
+
 	  # Cross-platform handling
 	  if (.Platform$OS.type == "windows") {
 		shell.exec(path)
 	  } else if (Sys.info()[["sysname"]] == "Darwin") {
-		system2("open", path)
+		system2("open", shQuote(path))
 	  } else {
-		system2("xdg-open", path)
+		system2("xdg-open", shQuote(path))
 	  }
 
 	})
@@ -1828,19 +2016,17 @@ server <- function(input, output, session) {
 	}
 
 	# Output directory validation
-	outdir_val <- trimws(input$outdir)
+	outdir <- clean_path(input$outdir)
 
-	if (is.null(outdir_val) || nchar(outdir_val) == 0 || 
-		tolower(outdir_val) == "output path") {
+	if (length(outdir) == 0 || !nzchar(outdir) ||
+		tolower(outdir) == "output path") {
 
 	  showNotification("Please provide a valid output directory path", type = "error")
 	  return(NULL)
 	}
 	
-	# Check if parent directory exists
-	parent_dir <- dirname(outdir_val)
-
-	if (!dir.exists(parent_dir)) {
+	# The folder itself, or its parent, must already exist
+	if (!dir.exists(outdir) && !dir.exists(dirname(outdir))) {
 	  showNotification("The specified path does not exist", type = "error")
 	  return(NULL)
 	}
@@ -1898,7 +2084,7 @@ server <- function(input, output, session) {
 	
 	# Resume from fail or exit
 	manifest_file <- file.path(
-	  input$outdir,
+	  outdir,
 	  "silo_download_manifest.csv"
 	)
 
@@ -2036,11 +2222,11 @@ server <- function(input, output, session) {
 	}
 	
 	# Create output directories
-	dir.create(input$outdir, recursive = TRUE, showWarnings = FALSE)
+	dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
 
 	# Top-level directories
-	standard_dir <- file.path(input$outdir, "standard")
-	apsim_dir <- file.path(input$outdir, "apsim")
+	standard_dir <- file.path(outdir, "standard")
+	apsim_dir <- file.path(outdir, "apsim")
 
 	dir.create(standard_dir, showWarnings = FALSE)
 	dir.create(apsim_dir, showWarnings = FALSE)
@@ -2125,7 +2311,7 @@ server <- function(input, output, session) {
 	if (nrow(coords) == 0 || any(is.na(coords[1,]))) {
 	  cat(
 		paste(Sys.time(), "INVALID GEOMETRY:", site$id, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 	  return(NULL)
@@ -2145,7 +2331,7 @@ server <- function(input, output, session) {
 
 	  cat(
 		paste(Sys.time(), "SKIPPED SITE (ALL DIST NA):", site_id, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 
@@ -2159,7 +2345,7 @@ server <- function(input, output, session) {
 
 	  cat(
 		paste(Sys.time(), "NO NEAREST STATION:", site_id, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 
@@ -2226,7 +2412,7 @@ server <- function(input, output, session) {
 	  log_error <- function(msg) {
 		cat(
 		  paste(Sys.time(), msg, "\n"),
-		  file = file.path(input$outdir, "error_log.txt"),
+		  file = file.path(outdir, "error_log.txt"),
 		  append = TRUE
 		)
 	  }
@@ -2387,8 +2573,10 @@ server <- function(input, output, session) {
 	  
 	  # Output file metadata
 	  format = format_out,
-	  patch_file_path = patch_file,
-	  drill_file_path = drill_file,
+	  start_date = as.character(input$start),
+	  end_date = as.character(input$end),
+	  patch_file_path = native_path(patch_file),
+	  drill_file_path = native_path(drill_file),
 	  
 	  # API request tracking (QA/audit)
 	  patch_url = patch_url_str,
@@ -2406,6 +2594,7 @@ server <- function(input, output, session) {
 	n <- nrow(pts_with_state)
 	n_skipped <- 0
 	n_failed <- 0
+	n_unsaved <- 0
 
 	withProgress(message = "Processing", value = 0, {
 
@@ -2473,7 +2662,7 @@ server <- function(input, output, session) {
 
 	  cat(
 		paste(Sys.time(), "SKIPPED SITE (ALL DIST NA):", site_id, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 
@@ -2487,7 +2676,7 @@ server <- function(input, output, session) {
 
 	  cat(
 		paste(Sys.time(), "NO NEAREST STATION:", site_id, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 
@@ -2528,7 +2717,7 @@ server <- function(input, output, session) {
 	  error = function(e) {
 		cat(
 		  paste(Sys.time(), "PROCESS_SITE ERROR:", e$message, "\n"),
-		  file = file.path(input$outdir, "error_log.txt"),
+		  file = file.path(outdir, "error_log.txt"),
 		  append = TRUE
 		)
 		NULL
@@ -2539,7 +2728,7 @@ server <- function(input, output, session) {
 	if (inherits(res, "try-error")) {
 	cat(
 	  paste(Sys.time(), "DRILL FAILED:", site_id, "\n"),
-	  file = file.path(input$outdir, "error_log.txt"),
+	  file = file.path(outdir, "error_log.txt"),
 	  append = TRUE
 	)
 }
@@ -2559,6 +2748,7 @@ server <- function(input, output, session) {
 	  "station","station_id","station_state","station_elev_m",
 	  "station_lat_dd","station_lon_dd",
 	  "dist_km","format",
+	  "start_date","end_date","datatype",
 	  "patch_file_path",
 	  "drill_file_path",
 	  "patch_url",
@@ -2572,13 +2762,40 @@ server <- function(input, output, session) {
 	  # Reorder columns consistently
 	  res <- res[, expected_cols, drop = FALSE]
 	  
-	  # A site is complete only when every requested file was written
+	  # A site is complete only when every requested file was written in this run
+	  # (checked before the summary merge adds files from earlier runs)
 	  complete <-
 		(input$datatype == "drill" || !is.na(res$patch_file_path)) &&
 		(input$datatype == "patch" || !is.na(res$drill_file_path))
 
+	  if (!complete) n_failed <- n_failed + 1
+
+	  # Create or update the live summary file
+	  summary_file <- file.path(
+	    outdir,
+	    "silo_station_summary.csv"
+	  )
+
+	  summary_saved <- tryCatch({
+		res <- update_summary(res, summary_file)
+		TRUE
+	  }, error = function(e) {
+		cat(
+		  paste(Sys.time(), "SUMMARY WRITE ERROR:", e$message, "\n"),
+		  file = file.path(outdir, "error_log.txt"),
+		  append = TRUE
+		)
+		FALSE
+	  })
+
+	  if (!summary_saved) {
+		n_unsaved <- n_unsaved + 1
+		res$datatype <- listed_datatype(res)
+	  }
+
 	  # Record completed sites in the manifest for resuming downloads
-	  if (complete) {
+	  # - Only after the summary row is saved, so unsaved sites run again
+	  if (complete && summary_saved) {
 
 		tryCatch(
 
@@ -2594,7 +2811,7 @@ server <- function(input, output, session) {
 				"\n"
 			  ),
 			  file = file.path(
-				input$outdir,
+				outdir,
 				"error_log.txt"
 			  ),
 			  append = TRUE
@@ -2602,27 +2819,7 @@ server <- function(input, output, session) {
 
 		  }
 		)
-
-	  } else {
-		n_failed <- n_failed + 1
 	  }
-
-	  # Create live summary file
-	  summary_file <- file.path(
-	    input$outdir,
-	    "silo_station_summary.csv"
-	  )
-
-	  tryCatch(
-		append_summary(res, summary_file),
-		error = function(e) {
-		  cat(
-			paste(Sys.time(), "SUMMARY WRITE ERROR:", e$message, "\n"),
-			file = file.path(input$outdir, "error_log.txt"),
-			append = TRUE
-		  )
-		}
-	  )
 
 	  # Store  in results list
 	  res_list[[i]] <- res
@@ -2657,7 +2854,18 @@ server <- function(input, output, session) {
 		duration = 10
 	  )
 	}
-		
+
+	if (n_unsaved > 0) {
+	  showNotification(
+		paste(
+		  n_unsaved, "site(s) could not be saved to silo_station_summary.csv.",
+		  "Close the file (e.g. in Excel) and run again"
+		),
+		type = "error",
+		duration = NULL
+	  )
+	}
+
 	# Combine all rows into single data frame
 	# Safe bind (prevents crash if inconsistent st
 
@@ -2668,7 +2876,7 @@ server <- function(input, output, session) {
 	  # Log failure
 	  cat(
 		paste(Sys.time(), "BIND_ROWS FAILED:", e$message, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 
@@ -2756,7 +2964,7 @@ server <- function(input, output, session) {
 
 	  cat(
 		paste(Sys.time(), "LINE CREATION FAILED:", e$message, "\n"),
-		file = file.path(input$outdir, "error_log.txt"),
+		file = file.path(outdir, "error_log.txt"),
 		append = TRUE
 	  )
 
@@ -3158,7 +3366,7 @@ server <- function(input, output, session) {
 		return("Run processing to generate outputs")
 	  }
 
-	  paste0("Output directory:\n", normalizePath(input$outdir))
+	  paste0("Output directory:\n", native_path(input$outdir))
 	})
  
 }

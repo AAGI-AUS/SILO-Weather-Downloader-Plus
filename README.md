@@ -72,7 +72,7 @@ Narrabri,2013,-30.20858,149.58883,2013-05-17,2013-10-24
 - Leaflet-based map interface
 - Multiple basemap options
 - State boundaries and state labels
-- Dynamic layer controls
+- Dynamic layer controls in a collapsible **Layer Guide** (top right), matching the **Map Guide**
 - Site, station and link QA details visualisation
 
 ![Interactive Map](figures/interactive_map.png)<br>
@@ -133,6 +133,18 @@ This improves accessibility for colour vision deficiencies.
 
 ---
 
+### Output Directory
+
+Set the output folder in the **Output directory** box in either way:
+- Type or paste a path. Windows (`C:\Data\Weather`), forward-slash (`C:/Data/Weather`, `/home/user/weather`), doubled-backslash and quoted paths are all accepted, including network paths.
+- Click **Browse...** to the left of the box. The system **Select folder** window opens at the folder shown in the box. Choose a folder (or create one) and click **Select Folder**.
+
+Saved file paths use the style of the computer running the app (`\` on Windows, `/` on Mac and Linux). Request URLs are standard web addresses.
+
+The folder window works when the app runs on your own computer, and the app waits while it is open. If the app is hosted elsewhere, paste the path instead.
+
+---
+
 ### Download Resume Support
 
 Large downloads can be resumed automatically. Completed sites are tracked using:
@@ -172,6 +184,15 @@ File naming rules:
 - Summary CSV
 - Download manifest
 - Error log
+
+The summary CSV (`silo_station_summary.csv`) holds one row per site, format and date range:
+- A later run with the same site, location, format and dates updates the row. For example, a patch point run followed by a grid point run gives one row listing both files.
+- `start_date` and `end_date` show the date range. `datatype` (`patch`, `drill` for grid point, or `both`) shows which files the row lists. It is `NA` if no file was saved.
+- If a new download fails, the row keeps the earlier file path while that file still exists. The failure is recorded in `error_log.txt`.
+- A different format or date range adds a separate row.
+- Close the file before running. If it cannot be written, the app shows a message and the sites are downloaded again on the next run.
+- Saving the file from Excel can change date or number formats, so later runs may add new rows instead of updating.
+- A summary file with different columns (from an earlier version) is renamed with `_old` and a new file is started.
 
 ### GIS Outputs
 - GeoPackage (.gpkg): accessible using ArcMap, ArcGIS Pro, QGIS, MapInfo Pro, CadCorp etc.
